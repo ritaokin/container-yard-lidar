@@ -1,0 +1,499 @@
+Листинг В.6 – Геометрическое уточнение результатов
+Геометрическое расстояние до поверхности, привязка групп к грузовым местам, разделение по ярусам и присоединение фрагментов.
+Расстояние до поверхности и геометрическая группировка
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 3 (нумерация с 0), строки 136–175. Фрагмент строк 8–47 листинга 6 электронного комплекта.
+def container_surface_distance(p, center):
+q = p - center
+ax = np.abs(q[:, 0])
+ay = np.abs(q[:, 1])
+dx = np.maximum(ax - WIDTH / 2, 0)
+dy = np.maximum(ay - LENGTH / 2, 0)
+base = center[2] - HEIGHT / 2
+top = center[2] + HEIGHT / 2
+dz = np.maximum.reduce([
+base - p[:, 2],
+p[:, 2] - top,
+np.zeros(len(p)),
+])
+roof = np.sqrt(
+dx**2
++ dy**2
++ (p[:, 2] - top)**2
+)
+side_x = np.sqrt(
+(ax - WIDTH / 2)**2
++ dy**2
++ dz**2
+)
+side_y = np.sqrt(
+dx**2
++ (ay - LENGTH / 2)**2
++ dz**2
+)
+# Днище не используется как наблюдаемая поверхность.
+return np.minimum.reduce([
+roof, side_x, side_y
+])
+Подготовка геометрических признаков
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 7 (нумерация с 0), строки 167–175. Фрагмент строк 52–60 листинга 6 электронного комплекта.
+def geometry_cache(x):
+ix=x['selected']; q=x['points_xyz'][ix]; pc=x['predicted_centers_world_xyz']
+[ix]
+# Расстояния рассчитываются до всех 120 мест; маска занятости не применяется.
+dist=np.column_stack([container_surface_distance(q,c) for c in centers])
+near=dist.argmin(axis=1); best=dist[np.arange(len(q)),near]
+second=np.partition(dist,1,axis=1)[:,1]
+# Расстояние между центрами с нормировкой
+по размерам контейнера.
+cd=np.linalg.norm((pc[:,None,:]-centers[None,:,:])/DIM,axis=2).astype(
+np.float32)
+return dist,near,best,second,cd
+Уточнение групп по геометрии
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 7 (нумерация с 0), строки 188–221. Фрагмент строк 65–98 листинга 6 электронного комплекта.
+def geometric_labels(cand,geo,parent=None):
+dist,near,best,second,cd=geo; tol=cand['tol']; method=cand['method']
+strong=(best<=tol)&(second-best>=CONFIG['assignment_margin_m'])
+lab=np.where(strong,near,-1).astype(np.int32)
+# Допустимые поверхности: в пределах порога
+и не далее 0,04 м от ближайшей.
+allowed=(dist<=tol)&(dist<=best[:,None]+.04)
+ambiguous=(best<=tol)&~strong
+# Опорные точки должны иметь однозначную привязку.
+Одних неоднозначных точек недостаточно.
+votes=np.bincount(lab[lab>=0],minlength=120)
+if method=='center_surface':
+allowed &= (votes[None,:]>=cand['min_pts'])
+ids=np.flatnonzero(ambiguous); score=np.where(allowed[ids],cd[ids],
+np.inf)
+if len(ids):
+j=score.argmin(axis=1); ok=np.isfinite(score[np.arange(len(ids)),j])
+; lab[ids[ok]]=j[ok]
+elif method=='hybrid':
+assert parent is not None
+if not cand['recover']: lab[parent<0]=-1
+# Разделение групп по допустимым поверхностям,
+объединение фрагментов с общим адресом.
+for k in np.unique(parent[parent>=0]):
+rows=np.flatnonzero(parent==k); good=lab[rows]>=0
+cnt=np.bincount(lab[rows][good],minlength=120)
+ids=rows[ambiguous[rows]]
+if not len(ids): continue
+eligible=allowed[ids]&(cnt[None,:]>0)&(votes[None,:]>=cand[
+'min_pts'])
+# Учитываются расстояние до поверхности, число
+опорных точек и прогноз центра.
+score=np.where(eligible,dist[ids]+.02*cd[ids]-.005*np.log1p(cnt[
+None,:]),np.inf)
+j=score.argmin(axis=1); ok=np.isfinite(score[np.arange(len(ids)),j])
+; lab[ids[ok]]=j[ok]
+if cand['recover']:
+ids=np.flatnonzero(ambiguous&(parent<0)); score=np.where(allowed[
+ids]&(votes[None,:]>=cand['min_pts']),cd[ids],np.inf)
+if len(ids):
+j=score.argmin(axis=1); ok=np.isfinite(score[np.arange(len(ids))
+,j]); lab[ids[ok]]=j[ok]
+support=np.bincount(lab[lab>=0],minlength=120)
+lab[(lab>=0)&(support[np.maximum(lab,0)]<cand['min_pts'])]=-1
+return lab
+Разделение по ярусам: параметры и функции
+Источник: 3D_Model_neuro.ipynb.json, ячейка 51 (нумерация с 0), строки 1–527. Фрагмент строк 194–471 листинга 6 электронного комплекта.
+# Пороговые значения для разделения групп по ярусам.
+SURFACE_TOLERANCE = 0.15 # метры
+MIN_CHILD_POINTS = 25
+MIN_INTERIOR_POINTS = 10
+MIN_INLIER_FRACTION = 0.80
+MIN_LOSS_IMPROVEMENT = 0.08 # метры
+MAX_FIT_POINTS = 1200
+rng = np.random.default_rng(42)
+# Расстояния до поверхностей контейнера
+def surface_distance(p, box):
+center_u, center_v, yaw, base_z = box
+c, s = np.cos(yaw), np.sin(yaw)
+u = p[:, 0] * c + p[:, 1] * s - center_u
+v = -p[:, 0] * s + p[:, 1] * c - center_v
+abs_u = np.abs(u)
+abs_v = np.abs(v)
+outside_u = np.maximum(abs_u - LENGTH / 2, 0)
+outside_v = np.maximum(abs_v - WIDTH / 2, 0)
+outside_z = np.maximum.reduce([
+base_z - p[:, 2],
+p[:, 2] - (base_z + HEIGHT),
+np.zeros(len(p)),
+])
+distance_to_top = np.sqrt(
+outside_u**2
++ outside_v**2
++ (p[:, 2] - (base_z + HEIGHT))**2
+)
+distance_to_length_ends = np.sqrt(
+(abs_u - LENGTH / 2)**2
++ outside_v**2
++ outside_z**2
+)
+distance_to_sides = np.sqrt(
+outside_u**2
++ (abs_v - WIDTH / 2)**2
++ outside_z**2
+)
+# Нижняя грань исключена:
+# крыша нижнего контейнера не относится
+# к днищу верхнего.
+return np.minimum.reduce([
+distance_to_top,
+distance_to_length_ends,
+distance_to_sides,
+])
+def fit_box(p, base_z):
+xy_centered = p[:, :2] - p[:, :2].mean(axis=0)
+covariance = (
+xy_centered.T @ xy_centered
+/ max(len(p), 1)
+)
+_, vectors = np.linalg.eigh(covariance)
+direction = vectors[:, -1]
+pca_yaw = np.arctan2(
+direction[1],
+direction[0],
+)
+angles = np.unique(np.mod(
+np.r_[
+np.deg2rad(np.arange(0, 180, 10)),
+pca_yaw,
+pca_yaw + np.pi / 2,
+],
+np.pi,
+))
+best_box = None
+best_loss = np.inf
+for yaw in angles:
+c, s = np.cos(yaw), np.sin(yaw)
+u = p[:, 0] * c + p[:, 1] * s
+v = -p[:, 0] * s + p[:, 1] * c
+u_centers = [
+np.percentile(u, 5) + LENGTH / 2,
+np.median(u),
+np.percentile(u, 95) - LENGTH / 2,
+]
+v_centers = [
+np.percentile(v, 5) + WIDTH / 2,
+np.median(v),
+np.percentile(v, 95) - WIDTH / 2,
+]
+for center_u in u_centers:
+for center_v in v_centers:
+box = (
+float(center_u),
+float(center_v),
+float(yaw),
+float(base_z),
+)
+loss = float(np.minimum(
+surface_distance(p, box),
+0.50,
+).mean())
+if loss < best_loss:
+best_loss = loss
+best_box = box
+return best_box
+# Разделение групп по ярусам без эталонной разметки.
+def refine_vertical_groups(input_labels):
+output_labels = input_labels.copy()
+next_label = int(input_labels.max()) + 1
+split_records = []
+for cluster_id in np.unique(input_labels):
+if cluster_id < 0:
+continue
+indices = np.flatnonzero(
+input_labels == cluster_id
+)
+p = points[indices]
+if len(p) < 2 * MIN_CHILD_POINTS:
+continue
+boxes = []
+eligible = True
+for tier in [0, 1]:
+base_z = ground_z + tier * HEIGHT
+top_z = base_z + HEIGHT
+# Требуются точки вне границы ярусов.
+interior = (
+(p[:, 2] >= base_z + 0.20)
+& (p[:, 2] <= top_z - 0.20)
+)
+if interior.sum() < MIN_INTERIOR_POINTS:
+eligible = False
+break
+tier_points = p[
+(p[:, 2] >= base_z - 0.10)
+& (p[:, 2] <= top_z + 0.10)
+]
+if len(tier_points) < MIN_CHILD_POINTS:
+eligible = False
+break
+if len(tier_points) > MAX_FIT_POINTS:
+selected = rng.choice(
+len(tier_points),
+MAX_FIT_POINTS,
+replace=False,
+)
+tier_points = tier_points[selected]
+boxes.append(
+fit_box(tier_points, base_z)
+)
+if not eligible:
+continue
+distances = np.column_stack([
+surface_distance(p, box)
+for box in boxes
+])
+child_assignment = distances.argmin(axis=1)
+nearest_distance = distances.min(axis=1)
+# Сопоставление геометрии одной группы
+# с геометрией двух контейнеров.
+one_box_loss = np.minimum(
+distances,
+0.50,
+).mean(axis=0).min()
+two_box_loss = np.minimum(
+nearest_distance,
+0.50,
+).mean()
+improvement = float(
+one_box_loss - two_box_loss
+)
+if improvement < MIN_LOSS_IMPROVEMENT:
+continue
+counts = []
+inlier_fractions = []
+accepted = True
+for tier in [0, 1]:
+selected = child_assignment == tier
+count = int(selected.sum())
+counts.append(count)
+if count < MIN_CHILD_POINTS:
+accepted = False
+break
+fraction = float((
+distances[selected, tier]
+<= SURFACE_TOLERANCE
+).mean())
+inlier_fractions.append(fraction)
+if fraction < MIN_INLIER_FRACTION:
+accepted = False
+break
+if not accepted:
+continue
+# Нижняя часть сохраняет исходный ID,
+# верхней присваивается новый.
+output_labels[
+indices[child_assignment == 1]
+] = next_label
+split_records.append({
+"source_cluster": int(cluster_id),
+"upper_cluster": int(next_label),
+"lower_points": counts[0],
+"upper_points": counts[1],
+"lower_surface_fraction": inlier_fractions[0],
+"upper_surface_fraction": inlier_fractions[1],
+"loss_improvement_m": improvement,
+"lower_box": list(boxes[0]),
+"upper_box": list(boxes[1]),
+})
+next_label += 1
+return output_labels, split_records
+Присоединение фрагментов: параметры и обработка
+Источник: 3D_Model_neuro.ipynb.json, ячейка 54 (нумерация с 0), строки 2–374. Фрагмент строк 693–950 листинга 6 электронного комплекта.
+# Пороговые значения для присоединения фрагментов.
+MAX_REFERENCE_FIT_POINTS = 1200
+MIN_REFERENCE_POINTS = 50
+MIN_REFERENCE_UPPER_FRACTION = 0.85
+MIN_REFERENCE_INTERIOR_POINTS = 10
+SURFACE_DISTANCE_LIMIT = 0.15
+MIN_REFERENCE_SURFACE_FRACTION = 0.80
+MIN_FRAGMENT_SURFACE_FRACTION = 0.90
+MAX_MEDIAN_NEIGHBOR_DISTANCE = 0.35
+MAX_P90_NEIGHBOR_DISTANCE = 0.75
+MIN_SCORE_MARGIN = 0.10
+rng = np.random.default_rng(42)
+upper_base = ground_z + HEIGHT
+upper_top = upper_base + HEIGHT
+# В качестве опор используются исходные группы.
+# Цепочное присоединение фрагментов исключено.
+split_parent_ids = {
+int(record["source_cluster"])
+for record in splits
+}
+# Поиск существующих групп верхнего яруса.
+# Эталонные метки при этом не используются.
+references = []
+for cluster_id in np.unique(baseline_labels):
+if cluster_id < 0:
+continue
+if int(cluster_id) in split_parent_ids:
+continue
+p = points[
+baseline_labels == cluster_id
+]
+if len(p) < MIN_REFERENCE_POINTS:
+continue
+upper_mask = (
+(p[:, 2] >= upper_base - 0.10)
+& (p[:, 2] <= upper_top + 0.10)
+)
+if (
+upper_mask.mean()
+< MIN_REFERENCE_UPPER_FRACTION
+):
+continue
+interior_count = int((
+(p[:, 2] >= upper_base + 0.20)
+& (p[:, 2] <= upper_top - 0.20)
+).sum())
+if (
+interior_count
+< MIN_REFERENCE_INTERIOR_POINTS
+):
+continue
+upper_points = p[upper_mask]
+fit_points = upper_points
+if len(fit_points) > MAX_REFERENCE_FIT_POINTS:
+selected = rng.choice(
+len(fit_points),
+MAX_REFERENCE_FIT_POINTS,
+replace=False,
+)
+fit_points = fit_points[selected]
+box = fit_box(
+fit_points,
+upper_base,
+)
+reference_surface_fraction = float((
+surface_distance(upper_points, box)
+<= SURFACE_DISTANCE_LIMIT
+).mean())
+if (
+reference_surface_fraction
+< MIN_REFERENCE_SURFACE_FRACTION
+):
+continue
+references.append({
+"cluster_id": int(cluster_id),
+"box": box,
+"tree": cKDTree(upper_points),
+})
+print(
+"Подходящих существующих верхних групп:",
+len(references),
+)
+# Присоединение фрагментов к существующим группам.
+# Операция выполняется без эталонной разметки.
+associated_labels = geometry_labels.copy()
+association_records = []
+for record in splits:
+fragment_id = int(record["upper_cluster"])
+fragment_mask = (
+geometry_labels == fragment_id
+)
+fragment_points = points[fragment_mask]
+candidates = []
+for reference in references:
+box_distances = surface_distance(
+fragment_points,
+reference["box"],
+)
+surface_fraction = float((
+box_distances
+<= SURFACE_DISTANCE_LIMIT
+).mean())
+if (
+surface_fraction
+< MIN_FRAGMENT_SURFACE_FRACTION
+):
+continue
+neighbor_distances, _ = (
+reference["tree"].query(
+fragment_points,
+k=1,
+)
+)
+median_distance = float(
+np.median(neighbor_distances)
+)
+p90_distance = float(
+np.percentile(
+neighbor_distances,
+90,
+)
+)
+if (
+median_distance
+> MAX_MEDIAN_NEIGHBOR_DISTANCE
+):
+continue
+if (
+p90_distance
+> MAX_P90_NEIGHBOR_DISTANCE
+):
+continue
+score = float(
+median_distance
++ np.minimum(
+box_distances,
+0.50,
+).mean()
+)
+candidates.append({
+"target_cluster": reference["cluster_id"],
+"score": score,
+"median_distance_m": median_distance,
+"p90_distance_m": p90_distance,
+"surface_fraction": surface_fraction,
+})
+candidates.sort(
+key=lambda item: item["score"]
+)
+accepted = False
+reason = "no_suitable_candidate"
+best = candidates[0] if candidates else None
+if len(candidates) == 1:
+accepted = True
+reason = "single_suitable_candidate"
+elif len(candidates) >= 2:
+margin = (
+candidates[1]["score"]
+- candidates[0]["score"]
+)
+if margin >= MIN_SCORE_MARGIN:
+accepted = True
+reason = "clear_best_candidate"
+else:
+reason = "ambiguous_candidates"
+if accepted:
+associated_labels[fragment_mask] = (
+best["target_cluster"]
+)
+association_records.append({
+"fragment_cluster": fragment_id,
+"accepted": accepted,
+"reason": reason,
+"candidate_count": len(candidates),
+"best_target_cluster": (
+best["target_cluster"]
+if best is not None
+else -1
+),
+"median_distance_m": (
+best["median_distance_m"]
+if best is not None
+else np.nan
+),
+"p90_distance_m": (
+best["p90_distance_m"]
+if best is not None
+else np.nan
+),
+"surface_fraction": (
+best["surface_fraction"]
+if best is not None
+else np.nan
+),
+})

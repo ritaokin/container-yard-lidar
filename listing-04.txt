@@ -1,0 +1,403 @@
+Листинг В.4 – Обучение нейронной сети PTv3
+Определение модели, настройки обучения, подготовка входных признаков, функция потерь, обучение до 20-й эпохи.
+Определение модели
+Источник: model_definition.py. Фрагмент строк 8–18 листинга 4 электронного комплекта.
+class ContainerCenterModel(nn.Module):
+def __init__(self):
+super().__init__()
+self.backbone = PointTransformerV3(in_channels=4, order=('z', 'z-trans')
+, stride=(2, 2), enc_depths=(1, 1, 1), enc_channels=(16, 32, 64), 
+enc_num_head=(2, 4, 8), enc_patch_size=(256, 256, 256), dec_depths=(
+1, 1), dec_channels=(32, 32), dec_num_head=(4, 4), dec_patch_size=(
+256, 256), enable_flash=False, upcast_attention=True, 
+upcast_softmax=True, drop_path=0.0, shuffle_orders=False, 
+cls_mode=False)
+self.semantic_head = nn.Linear(32, 2)
+self.offset_head = nn.Linear(32, 3)
+def forward(self, data):
+point = self.backbone(data)
+return (self.semantic_head(point.feat), self.offset_head(point.feat))
+Замена слоёв нормализации
+Источник: 3D_Model_neuro.ipynb.json, ячейка 41 (нумерация с 0), строки 1–408. Фрагмент строк 185–198 листинга 4 электронного комплекта.
+def replace_bn(module):
+for name, child in list(module.named_children()):
+if isinstance(child, nn.BatchNorm1d):
+module._modules[name] = nn.LayerNorm(
+child.num_features,
+eps=child.eps,
+)
+else:
+replace_bn(child)
+large_model = namespace["ContainerCenterModel"]()
+replace_bn(large_model)
+Параметры обучения
+Источник: 3D_Model_neuro.ipynb.json, ячейка 42 (нумерация с 0), строки 1–697. Фрагмент строк 457–493 листинга 4 электронного комплекта.
+required = [
+"large_model",
+"large_model_definition",
+"SCENE_DIR",
+"BLOCKS_DIR",
+"match_instance_masks",
+]
+missing = [
+name
+for name in required
+if name not in globals()
+]
+if missing:
+raise RuntimeError(
+"Запускай в той же среде после TEST_4096_OK. "
+"Не найдены: " + ", ".join(missing)
+)
+if not torch.cuda.is_available():
+raise RuntimeError("CUDA недоступна.")
+CONTEXT_CONFIG = {
+"epochs": 5,
+"max_points": 4096,
+"min_points": 32,
+"grid_size_m": 0.10,
+"attention_patch_size": 256,
+"learning_rate": 0.0003,
+"offset_loss_weight": 1.0,
+"gradient_clip": 5.0,
+"seed": 42,
+}
+Подготовка входа и функция потерь
+Источник: 3D_Model_neuro.ipynb.json, ячейка 42 (нумерация с 0), строки 1–697. Фрагмент строк 694–797 листинга 4 электронного комплекта.
+def make_context_example(example):
+rows = example["rows"]
+block_id = example["block_id"]
+coord = (
+context_xyz[rows]
+- context_origins[block_id]
+).astype(np.float32)
+grid = example["grid"].copy()
+grid -= grid.min(axis=0)
+features = np.column_stack([
+coord,
+context_height[rows],
+]).astype(np.float32)
+model_input = {
+"coord": torch.from_numpy(coord).cuda(),
+"grid_coord": torch.from_numpy(
+grid.astype(np.int32)
+).cuda(),
+"feat": torch.from_numpy(features).cuda(),
+"offset": torch.tensor(
+[len(rows)],
+dtype=torch.long,
+device="cuda",
+),
+}
+return (
+model_input,
+torch.from_numpy(
+context_semantic[rows]
+).cuda(),
+torch.from_numpy(
+context_instance[rows]
+).cuda(),
+torch.from_numpy(
+context_targets[rows]
+).cuda(),
+)
+class_counts = np.bincount(
+context_semantic,
+minlength=2,
+).astype(np.float32)
+weights = 1.0 / np.maximum(class_counts, 1.0)
+weights /= weights.mean()
+context_class_weights = torch.tensor(
+weights,
+dtype=torch.float32,
+device="cuda",
+)
+def context_loss(
+logits,
+predicted_offsets,
+classes,
+instances,
+target_offsets,
+):
+ce = F.cross_entropy(
+logits,
+classes,
+weight=context_class_weights,
+)
+valid = instances >= 0
+if valid.any().item():
+per_point = F.smooth_l1_loss(
+predicted_offsets[valid],
+target_offsets[valid],
+reduction="none",
+).mean(dim=1)
+ids = instances[valid]
+regression = torch.stack([
+per_point[ids == obj_id].mean()
+for obj_id in torch.unique(ids)
+]).mean()
+else:
+regression = predicted_offsets.sum() * 0.0
+total = (
+ce
++ CONTEXT_CONFIG["offset_loss_weight"]
+* regression
+)
+return total, ce, regression
+Первые пять эпох
+Источник: 3D_Model_neuro.ipynb.json, ячейка 42 (нумерация с 0), строки 1–697. Фрагмент строк 950–1096 листинга 4 электронного комплекта.
+context_optimizer = torch.optim.AdamW(
+large_model.parameters(),
+lr=CONTEXT_CONFIG["learning_rate"],
+weight_decay=0.01,
+)
+(context_dir / "model_definition.py").write_text(
+large_model_definition,
+encoding="utf-8",
+)
+(context_dir / "config.json").write_text(
+json.dumps(
+{
+**CONTEXT_CONFIG,
+"source_scene": str(source_file),
+"source_sha256": context_source_hash,
+"blocks_dir": str(BLOCKS_DIR),
+"skipped_blocks": context_skipped,
+"purpose": "single_scene_context_experiment",
+},
+ensure_ascii=False,
+indent=2,
+),
+encoding="utf-8",
+)
+history = []
+torch.cuda.synchronize()
+training_started = time.perf_counter()
+for epoch in range(1, CONTEXT_CONFIG["epochs"] + 1):
+large_model.train()
+order = context_rng.permutation(
+len(context_examples)
+)
+accumulated = np.zeros(3, dtype=np.float64)
+for position, example_index in enumerate(order, start=1):
+example = context_examples[example_index]
+data, classes, instances, targets = (
+make_context_example(example)
+)
+context_optimizer.zero_grad(set_to_none=True)
+logits, predicted_offsets = large_model(data)
+loss, ce, regression = context_loss(
+logits,
+predicted_offsets,
+classes,
+instances,
+targets,
+)
+if not torch.isfinite(loss).item():
+raise RuntimeError(
+f"Неконечная ошибка: эпоха {epoch}, "
+f"блок {example['block_id']}."
+)
+loss.backward()
+norm = nn.utils.clip_grad_norm_(
+large_model.parameters(),
+CONTEXT_CONFIG["gradient_clip"],
+)
+if not torch.isfinite(norm).item():
+raise RuntimeError(
+"Получены неконечные градиенты."
+)
+context_optimizer.step()
+accumulated += [
+float(loss.detach().item()),
+float(ce.detach().item()),
+float(regression.detach().item()),
+]
+if position % 20 == 0:
+print(
+f"Эпоха {epoch}/{CONTEXT_CONFIG['epochs']}: "
+f"обработано {position}/{len(order)} блоков",
+flush=True,
+)
+means = accumulated / len(context_examples)
+history.append({
+"epoch": epoch,
+"loss": means[0],
+"semantic_loss": means[1],
+"offset_loss_all_blocks": means[2],
+})
+pd.DataFrame(history).to_csv(
+context_dir / "training_log.csv",
+index=False,
+)
+temporary = context_dir / "checkpoint.tmp"
+torch.save(
+{
+"model_state_dict": large_model.state_dict(),
+"optimizer_state_dict": context_optimizer.state_dict(),
+"epoch": epoch,
+"config": CONTEXT_CONFIG,
+"model_definition": large_model_definition,
+"normalization": "BatchNorm1d_to_LayerNorm",
+"source_scene": str(source_file),
+"source_sha256": context_source_hash,
+"sample_indices_file": str(
+context_dir / "sample_indices.npz"
+),
+},
+temporary,
+)
+temporary.replace(
+context_dir / "checkpoint.pt"
+)
+print(
+f"ЭПОХА {epoch} ЗАВЕРШЕНА | "
+f"loss={means[0]:.4f} | "
+f"CE={means[1]:.4f} | "
+f"offset={means[2]:.4f}",
+flush=True,
+)
+torch.cuda.synchronize()
+training_seconds = time.perf_counter() - training_started
+Параметры продолжения обучения
+Источник: 3D_Model_neuro.ipynb.json, ячейка 43 (нумерация с 0), строки 1–346. Фрагмент строк 1180–1184 листинга 4 электронного комплекта.
+EXTRA_EPOCHS = 15
+START_EPOCH = 5
+CHECK_EPS = 0.75
+CHECK_MIN_SAMPLES = 5
+Сохранение модели и продолжение обучения до 20-й эпохи
+Источник: 3D_Model_neuro.ipynb.json, ячейка 43 (нумерация с 0), строки 1–346. Фрагмент строк 1244–1425 листинга 4 электронного комплекта.
+def save_context_continuation(filename, total_epoch):
+target = context_dir / filename
+temporary = target.with_suffix(".tmp")
+torch.save(
+{
+"model_state_dict": large_model.state_dict(),
+"optimizer_state_dict": (
+context_optimizer.state_dict()
+),
+"epoch": total_epoch,
+"config": {
+**CONTEXT_CONFIG,
+"epochs": START_EPOCH + EXTRA_EPOCHS,
+},
+"model_definition": large_model_definition,
+"normalization": "BatchNorm1d_to_LayerNorm",
+"source_scene": str(source_file),
+"source_sha256": context_source_hash,
+"sample_indices_file": str(
+context_dir / "sample_indices.npz"
+),
+"selection_rule": {
+"metric": "training_example_instance_f1",
+"eps_m": CHECK_EPS,
+"min_samples": CHECK_MIN_SAMPLES,
+},
+},
+temporary,
+)
+temporary.replace(target)
+# Исходная модель включена в сравнение.
+save_context_continuation(
+"best_instance_debug_checkpoint.pt",
+START_EPOCH,
+)
+# Продолжение обучения
+torch.cuda.synchronize()
+started = time.perf_counter()
+for extra_epoch in range(1, EXTRA_EPOCHS + 1):
+total_epoch = START_EPOCH + extra_epoch
+large_model.train()
+order = context_rng.permutation(
+len(context_examples)
+)
+accumulated = np.zeros(3, dtype=np.float64)
+for position, example_index in enumerate(order, start=1):
+example = context_examples[example_index]
+data, classes, instances, targets = (
+make_context_example(example)
+)
+context_optimizer.zero_grad(set_to_none=True)
+logits, predicted_offsets = large_model(data)
+loss, ce, regression = context_loss(
+logits,
+predicted_offsets,
+classes,
+instances,
+targets,
+)
+if not torch.isfinite(loss).item():
+raise RuntimeError(
+f"Неконечная ошибка: эпоха {total_epoch}."
+)
+loss.backward()
+gradient_norm = nn.utils.clip_grad_norm_(
+large_model.parameters(),
+CONTEXT_CONFIG["gradient_clip"],
+)
+if not torch.isfinite(gradient_norm).item():
+raise RuntimeError(
+f"Неконечные градиенты: эпоха {total_epoch}."
+)
+context_optimizer.step()
+accumulated += [
+float(loss.detach().item()),
+float(ce.detach().item()),
+float(regression.detach().item()),
+]
+means = accumulated / len(context_examples)
+continuation_log.append({
+"total_epoch": total_epoch,
+"loss": means[0],
+"semantic_loss": means[1],
+"offset_loss_all_blocks": means[2],
+})
+pd.DataFrame(continuation_log).to_csv(
+context_dir / "continuation_log.csv",
+index=False,
+)
+save_context_continuation(
+"continuation_checkpoint.pt",
+total_epoch,
+)
+print(
+f"Эпоха {total_epoch}/20 | "
+f"loss={means[0]:.4f} | "
+f"CE={means[1]:.4f} | "
+f"offset={means[2]:.4f}",
+flush=True,
+)
+# Оценка выполняется после каждой пятой эпохи.
+if total_epoch % 5 == 0:
+result = evaluate_context(
+f"epoch_{total_epoch}"
+)
+result["total_epoch"] = total_epoch
+evaluation_history.append(result)
+chosen = result.loc[
+np.isclose(result["eps_m"], CHECK_EPS)
+& (
+result["min_samples"]
+== CHECK_MIN_SAMPLES
+)
+].iloc[0]
+current_f1 = float(chosen["f1"])
+print(
+f"ПРОВЕРКА: эпоха {total_epoch}, "
+f"F1 при eps=0.75: {current_f1:.4f}",
+flush=True,
+)
+if current_f1 > best_f1:
+best_f1 = current_f1
+best_epoch = total_epoch
+save_context_continuation(
+"best_instance_debug_checkpoint.pt",
+total_epoch,
+)
+pd.concat(
+evaluation_history,
+ignore_index=True,
+).to_csv(
+context_dir / "continuation_evaluation.csv",
+index=False,
+)

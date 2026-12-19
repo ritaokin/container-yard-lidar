@@ -1,0 +1,455 @@
+Листинг В.1 – Моделирование сканирования шестью лидарами
+Параметры модели OS1-128, координаты датчиков, направления лучей, загрузка геометрии и построение объединённого облака.
+Параметры сканирования, ориентация и формирование лучей
+Источник: 3Dmodel.ipynb.json, ячейка 30 (нумерация с 0), строки 1–461. Фрагмент строк 29–246 листинга 1 электронного комплекта.
+SCAN = {
+"root_dir": (
+"/content/drive/MyDrive/"
+"Colab Notebooks/Puma/14.10.26/datasets/"
+"robust_os1_layout"
+),
+"refined_subdir": "refined_six_lidars",
+"output_subdir": "six_lidar_dataset",
+# Исходная модель в системе Z-up.
+# Преобразование Y в Z не требуется.
+"model_filename": "refined_six_lidars.glb",
+"channels": 128,
+"columns": 2048,
+"vertical_min_deg": -21.2,
+"vertical_max_deg": 21.2,
+# При None путь читается из refinement_summary.json.
+"beam_metadata_path": None,
+# Ограничения дальности при моделировании.
+# Реальная вероятность обнаружения не учитывается.
+"min_range_m": 0.5,
+"max_range_m": 90.0,
+"batch_rays": 8192,
+# Параметры предобработки.
+"voxel_size_m": 0.10,
+"roi_margin_xy_m": 0.50,
+# Удаление точек вблизи плоскости земли.
+"ground_remove_distance_m": 0.08,
+# Поиск плоскости около отметки площадки.
+"ground_candidate_band_m": 0.40,
+"ground_max_tilt_deg": 5.0,
+"ground_max_height_error_m": 0.25,
+"ransac_iterations": 150,
+"ransac_threshold_m": 0.04,
+"ransac_max_points": 30000,
+"ground_min_inliers": 50,
+# Параметры отображения.
+"display_points_per_lidar": 20000,
+"display_processed_points": 100000,
+"figure_height": 850,
+"seed": 42,
+}
+PALETTE_RGB = np.array([
+[31, 119, 180],
+[214, 39, 40],
+[44, 160, 44],
+[148, 103, 189],
+[255, 127, 14],
+[23, 190, 207],
+], dtype=np.uint8)
+def ds_log(text):
+print(text, flush=True)
+def ds_save_json(path, data):
+Path(path).write_text(
+json.dumps(data, ensure_ascii=False, indent=2),
+encoding="utf-8",
+)
+def ds_hash(path):
+digest = hashlib.sha256()
+with Path(path).open("rb") as stream:
+for block in iter(
+lambda: stream.read(1024 * 1024),
+b"",
+):
+digest.update(block)
+return digest.hexdigest()
+# Направления лучей и положение датчика
+def ds_pose(row):
+heading, tilt = np.deg2rad([
+float(row["heading_deg"]),
+float(row["tilt_deg"]),
+])
+c, s = np.cos(heading), np.sin(heading)
+a, b = np.cos(tilt), np.sin(tilt)
+yaw = np.array([
+[c, -s, 0],
+[s, c, 0],
+[0, 0, 1],
+])
+pitch = np.array([
+[a, 0, b],
+[0, 1, 0],
+[-b, 0, a],
+])
+origin = np.array([
+row["x"], row["y"], row["z"],
+], dtype=float)
+return origin, yaw @ pitch
+def ds_local_rays(source_config):
+metadata_path = (
+SCAN["beam_metadata_path"]
+or source_config.get("beam_metadata_path")
+)
+if metadata_path:
+metadata = json.loads(
+Path(metadata_path).read_text(
+encoding="utf-8"
+)
+)
+intrinsics = metadata.get(
+"beam_intrinsics",
+metadata,
+)
+altitude = np.asarray(
+intrinsics["beam_altitude_angles"],
+dtype=float,
+)
+azimuth_offset = np.asarray(
+intrinsics["beam_azimuth_angles"],
+dtype=float,
+)
+profile = "metadata_angles_common_origin"
+else:
+altitude = np.linspace(
+SCAN["vertical_max_deg"],
+SCAN["vertical_min_deg"],
+SCAN["channels"],
+)
+azimuth_offset = np.zeros(
+SCAN["channels"]
+)
+profile = "approximate_uniform_common_origin"
+if (
+altitude.shape != (128,)
+or azimuth_offset.shape != (128,)
+or not np.isfinite(
+np.r_[altitude, azimuth_offset]
+).all()
+):
+raise ValueError(
+"Нужны 128 корректных углов каналов."
+)
+width = int(SCAN["columns"])
+encoder = (
+2 * np.pi
+* (1 - np.arange(width) / width)
+)[None, :]
+azimuth = (
+encoder
+- np.deg2rad(azimuth_offset)[:, None]
+)
+elevation = np.deg2rad(
+altitude
+)[:, None]
+directions = np.stack([
+np.cos(elevation) * np.cos(azimuth),
+np.cos(elevation) * np.sin(azimuth),
+np.broadcast_to(
+np.sin(elevation),
+azimuth.shape,
+),
+], axis=-1).reshape(-1, 3)
+channel_indices = np.repeat(
+np.arange(128, dtype=np.uint16),
+width,
+)
+column_indices = np.tile(
+np.arange(width, dtype=np.uint16),
+128,
+)
+return (
+directions,
+channel_indices,
+column_indices,
+profile,
+)
+Геометрия сцены и трассировка лучей
+Источник: 3Dmodel.ipynb.json, ячейка 30 (нумерация с 0), строки 1–461. Фрагмент строк 253–466 листинга 1 электронного комплекта.
+def ds_load_scene(path):
+scene = trimesh.load_scene(
+str(path),
+process=False,
+)
+parts = []
+object_names = []
+for node in scene.graph.nodes_geometry:
+transform, geometry_name = scene.graph[node]
+geometry = scene.geometry[geometry_name]
+if not isinstance(
+geometry, trimesh.Trimesh
+):
+continue
+if len(geometry.faces) == 0:
+continue
+mesh = geometry.copy()
+mesh.apply_transform(transform)
+if not np.isfinite(mesh.vertices).all():
+raise ValueError(
+f"Некорректные вершины: {node}"
+)
+object_index = len(object_names)
+object_names.append(str(node))
+parts.append({
+"name": str(node),
+"mesh": mesh,
+"object_index": object_index,
+})
+if not parts:
+raise RuntimeError(
+"В GLB нет треугольной геометрии."
+)
+return parts, object_names
+def ds_scan_scene_for_sensor(parts, lidar_id):
+meshes = []
+object_labels = []
+for part in parts:
+# Корпус текущего датчика исключён из сцены.
+# Начало всех лучей совпадает
+# с оптическим центром датчика.
+if part["name"].endswith(
+f"{lidar_id}_sensor_body"
+):
+continue
+mesh = part["mesh"]
+meshes.append(mesh)
+object_labels.append(
+np.full(
+len(mesh.faces),
+part["object_index"],
+dtype=np.int32,
+)
+)
+return (
+trimesh.util.concatenate(meshes),
+np.concatenate(object_labels),
+)
+# Моделирование одного скана
+def ds_scan_one(
+parts,
+row,
+local_directions,
+):
+from trimesh.ray.ray_pyembree import (
+RayMeshIntersector
+)
+lidar_id = str(row["lidar"])
+mesh, face_objects = ds_scan_scene_for_sensor(
+parts,
+lidar_id,
+)
+engine = RayMeshIntersector(mesh)
+origin, rotation = ds_pose(row)
+directions = (
+local_directions @ rotation.T
+)
+directions /= np.linalg.norm(
+directions,
+axis=1,
+keepdims=True,
+)
+ray_count = len(directions)
+# Коды состояния луча:
+# 0 – пересечение с моделью не найдено;
+# 1 – принятое отражение;
+# 2 – первое пересечение ближе min_range;
+# 3 – первое пересечение дальше max_range.
+status = np.zeros(
+ray_count,
+dtype=np.uint8,
+)
+first_range = np.full(
+ray_count,
+np.nan,
+dtype=float,
+)
+first_object = np.full(
+ray_count,
+-1,
+dtype=np.int32,
+)
+batch_size = int(SCAN["batch_rays"])
+for start in range(
+0, ray_count, batch_size
+):
+stop = min(
+start + batch_size,
+ray_count,
+)
+batch = directions[start:stop]
+points, local_ray_ids, face_ids = (
+engine.intersects_location(
+np.repeat(
+origin[None, :],
+len(batch),
+axis=0,
+),
+batch,
+multiple_hits=False,
+)
+)
+if len(points) == 0:
+continue
+ray_ids = (
+local_ray_ids + start
+)
+distances = np.linalg.norm(
+points - origin,
+axis=1,
+)
+first_range[ray_ids] = distances
+first_object[ray_ids] = face_objects[
+face_ids
+]
+status[ray_ids] = 1
+status[
+ray_ids[
+distances < SCAN["min_range_m"]
+]
+] = 2
+status[
+ray_ids[
+distances > SCAN["max_range_m"]
+]
+] = 3
+accepted_ray_ids = np.flatnonzero(
+status == 1
+).astype(np.uint32)
+points = (
+origin
++ directions[accepted_ray_ids]
+* first_range[accepted_ray_ids, None]
+)
+return {
+"origin": origin,
+"rotation": rotation,
+"directions": directions,
+"status": status,
+"first_range": first_range,
+"ray_ids": accepted_ray_ids,
+"points": points,
+# Запись эталонной разметки в отдельный файл.
+"point_object_indices": first_object[
+accepted_ray_ids
+],
+}
+Фрагмент основной программы: сканирование и объединение данных
+Источник: 3Dmodel.ipynb.json, ячейка 30 (нумерация с 0), строки 731–1477. Фрагмент строк 632–778 листинга 1 электронного комплекта.
+point_parts = []
+sensor_parts = []
+ray_parts = []
+truth_parts = []
+statistics = []
+sensor_origins = []
+sensor_rotations = []
+ds_log("\n[2/6] Полные сканы всех шести лидаров...")
+for sensor_index, (_, row) in enumerate(
+selected.iterrows()
+):
+lidar_id = str(row["lidar"])
+sensor_started = time.perf_counter()
+ds_log(f"Сканирование {lidar_id}...")
+scan = ds_scan_one(
+parts,
+row,
+local_directions,
+)
+points = scan["points"]
+# Скан без эталонных идентификаторов.
+np.savez_compressed(
+output / f"scan_{lidar_id}.npz",
+points_xyz=points,
+accepted_ray_index=scan["ray_ids"],
+ray_directions_xyz=scan["directions"],
+ray_status=scan["status"],
+first_intersection_range_m=scan["first_range"],
+channel_index=channel_indices,
+horizontal_column_index=column_indices,
+sensor_xyz=scan["origin"],
+sensor_rotation=scan["rotation"],
+)
+if len(points):
+trimesh.points.PointCloud(
+points
+).export(
+str(output / f"scan_{lidar_id}.ply")
+)
+point_parts.append(points)
+sensor_parts.append(np.full(
+len(points),
+sensor_index,
+dtype=np.uint8,
+))
+ray_parts.append(
+scan["ray_ids"]
+)
+truth_parts.append(
+scan["point_object_indices"]
+)
+sensor_origins.append(
+scan["origin"]
+)
+sensor_rotations.append(
+scan["rotation"]
+)
+statistics.append({
+"lidar": lidar_id,
+"rays": len(local_directions),
+"accepted_returns": len(points),
+"no_intersection": int(
+(scan["status"] == 0).sum()
+),
+"too_near": int(
+(scan["status"] == 2).sum()
+),
+"too_far": int(
+(scan["status"] == 3).sum()
+),
+"elapsed_seconds": (
+time.perf_counter()
+- sensor_started
+),
+})
+ds_log(
+f"{lidar_id}: принято {len(points):,} отражений."
+)
+combined = np.concatenate(
+point_parts
+)
+sensor_indices = np.concatenate(
+sensor_parts
+)
+combined_ray_indices = np.concatenate(
+ray_parts
+)
+ground_truth_objects = np.concatenate(
+truth_parts
+)
+if len(combined) == 0:
+raise RuntimeError(
+"Все сканы пустые."
+)
+ds_log("\n[3/6] Сохранение объединённого облака...")
+np.savez_compressed(
+output / "combined_raw.npz",
+points_xyz=combined,
+sensor_index=sensor_indices,
+accepted_ray_index=combined_ray_indices,
+sensor_ids=selected[
+"lidar"
+].astype(str).to_numpy(),
+sensor_origins_xyz=np.asarray(
+sensor_origins
+),
+sensor_rotations=np.asarray(
+sensor_rotations
+),
+)
+# Эталон сохраняется отдельно от входных данных.
+np.savez_compressed(
+output / "ground_truth_point_objects.npz",
+object_index=ground_truth_objects,
+)

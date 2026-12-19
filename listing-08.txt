@@ -1,0 +1,338 @@
+Листинг В.8 – Оптимизация размещения лидаров
+Геометрическое моделирование разных компоновок, оценка вариантов на подборочных сценах и фиксация выбранных координат.
+Перемещение датчиков и геометрический расчёт
+Источник: LiDAR_MultiScene_Optimization.ipynb.json, ячейка 4 (нумерация с 0), строки 1–384. Фрагмент строк 652–693 листинга 8 электронного комплекта.
+def move_parts(layout):
+lookup={r.lidar:r for _,r in layout.iterrows()}; out=[]
+for part in parts:
+m=re.fullmatch(r'(L[1-6])_(mast|base_plate|bracket|stem|sensor_body)',
+part['name'])
+if not m: out.append(part); continue
+key,kind=m.groups(); a,b=base_poses[key],lookup[key]
+o0,R0=ds_pose(a); o1,R1=ds_pose(b)
+if np.array_equal(o0,o1) and np.array_equal(R0,R1): out.append(part); 
+continue
+da=np.deg2rad(b.heading_deg-a.heading_deg); co,si=np.cos(da),np.sin(da)
+yaw=np.array([[co,-si,0],[si,co,0],[0,0,1]])
+mesh=part['mesh'].copy(); v=np.asarray(mesh.vertices).copy()
+if kind=='sensor_body': v=(v-o0)@(R1@R0.T).T+o1
+else:
+oldz=v[:,2].copy(); v=(v-o0)@yaw.T+o1
+if kind=='base_plate': v[:,2]=oldz
+elif kind=='mast':
+low,high=oldz.min(),oldz.max(); v[:,2]=low+(oldz-low)*(high+(o1[
+2]-o0[2])-low)/(high-low)
+mesh.vertices=v; out.append({**part,'mesh':mesh})
+return out
+def geometry_support(scan_results):
+# Оценка видимости по известному в симуляторе
+классу треугольника.
+# Вокселизация с шагом 0,1 м; затем привязка
+точек к поверхности.
+pts=np.concatenate([s['points'][container_obj[s['point_object_indices']]] 
+for s in scan_results],axis=0)
+if not len(pts): return np.zeros(len(cells),int)
+vox=np.floor(pts/float(SCAN['voxel_size_m'])).astype(np.int64)
+_,inv=np.unique(vox,axis=0,return_inverse=True); counts=np.bincount(inv)
+pts=np.column_stack([np.bincount(inv,weights=pts[:,j])/counts for j in 
+range(3)])
+best=np.full(len(pts),np.inf); second=best.copy(); ids=np.full(len(pts),-1,
+int)
+for i,c in enumerate(centers):
+dist=container_surface_distance(pts,c); better=dist<best
+second=np.where(better,best,np.minimum(second,dist)); best=np.where(
+better,dist,best); ids[better]=i
+good=(best<=CONFIG['surface_tolerance_m'])&(second-best>=CONFIG[
+'assignment_margin_m'])
+return np.bincount(ids[good],minlength=len(cells))
+def simulate(layout,keep=False):
+new_parts=move_parts(layout); results=[]; rays=[]
+for _,row in layout.iterrows():
+s=ds_scan_one(new_parts,row,local_directions); results.append(s)
+good=s['status']==1; rays.append((s['origin'],s['directions'][good],s[
+'first_range'][good]))
+ev=evidence(rays); support=geometry_support(results); table=classify(ev,
+support)
+return table,ev,results if keep else None
+Генерация сценариев и моделирование
+Источник: LiDAR_MultiScene_Optimization.ipynb.json, ячейка 6 (нумерация с 0), строки 1–101. Фрагмент строк 698–798 листинга 8 электронного комплекта.
+from itertools import product
+import os, shutil
+POSE_COLS=['x','y','z','height_m','heading_deg','tilt_deg']
+assert original_verified, 'Исходная карта не воспроизведена.'
+DRIVE=Path('/content/drive/MyDrive')
+prior_paths={
+'v1':DRIVE/'layout_optimization/20261204_204921_752362/best_sensor_positions
+.csv',
+'v2':DRIVE/'layout_optimization_v2/20261204_210438_124242/best_sensor_positi
+ons.csv',
+'v3':DRIVE/'layout_optimization_v3/20261204_214027_080720/best_sensor_positi
+ons.csv'}
+layouts={'baseline':selected[['lidar']+POSE_COLS].copy()}
+for name,path in prior_paths.items():
+if not path.is_file(): raise FileNotFoundError(path)
+layouts[name]=pd.read_csv(path).sort_values('lidar').reset_index(drop=True)[
+['lidar']+POSE_COLS]
+assert layouts[name].lidar.tolist()==selected.lidar.tolist()
+assert np.isfinite(layouts[name][POSE_COLS].to_numpy(float)).all()
+layouts[name].to_csv(OUTPUT/f'{name}_sensor_positions.csv',index=False,
+float_format='%.17g')
+original_parts=parts
+original_names=object_names
+original_container_obj=container_obj.copy()
+source_idx={str(r.truth_object_name):i for i,r in BASE.iterrows() if 
+r.truth_state=='occupied'}
+templates=sorted([p for p in original_parts if original_container_obj[p[
+'object_index']]],key=lambda p:p['name'])
+assert len(templates)==79 and {p['name'] for p in templates}==set(source_idx)
+background=[p for p in original_parts if not original_container_obj[p[
+'object_index']]]
+lower={int(r.slot):i for i,r in cells.iterrows() if r.layer==1}
+upper={int(r.slot):i for i,r in cells.iterrows() if r.layer==2}
+slots=np.array(sorted(lower)); assert len(slots)==60 and set(lower)==set(upper)
+# Для каждого типа формируются две сцены: для настройки и проверки.
+SPECS=[('low','Низкая заполненность',20,5),('medium','Средняя заполненность',30,
+15),('original_density','Исходная плотность',21,29),('single','Преобладание 
+одного яруса',41,19),('double','Преобладание двух ярусов',11,34),('high',
+'Высокая заполненность',10,40),('almost_full','Почти полная заполненность',
+8,50),('center','Концентрация в центре',21,29),('edge','Концентрация по 
+краям',21,29),('uneven','Неравномерность рядов',21,29)]
+def generate_scenarios():
+seen={tuple(BASE.truth_state=='occupied')}; out=[]
+# Шесть прежних схем исключаются при той же последовательности генератора.
+old_rng=np.random.default_rng(20261205)
+for n in [50,60,45,55,48,51]:
+a=old_rng.choice(slots,size=n,replace=False); b=old_rng.choice(a,
+size=79-n,replace=False)
+z=np.zeros(120,bool); z[[lower[int(k)] for k in a]+[upper[int(k)] for k 
+in b]]=True
+seen.add(tuple(z)); old_rng.permutation(79)
+rr=np.array([cells.iloc[lower[k]].row for k in slots]); pp=np.array([
+13-cells.iloc[lower[k]].position for k in slots])
+dist=((rr-3)/2)**2+((pp-6.5)/5.5)**2
+for split in ['tune','test']:
+for i,(kind,label,n1,n2) in enumerate(SPECS,1):
+seed=(2026121000 if split=='tune' else 2026122000)+i
+rng=np.random.default_rng(seed)
+if kind=='center': weights=np.exp(-3*dist)
+elif kind=='edge': weights=np.exp(3*dist)
+elif kind=='uneven': weights=np.array([.15,5,.3,5,.15])[rr-1]
+else: weights=np.ones(60)
+for attempt in range(1000):
+bottom=rng.choice(slots,n1+n2,replace=False,p=weights/weights.su
+m())
+top=rng.choice(bottom,n2,replace=False,p=weights[bottom]
+/weights[bottom].sum())
+dest=sorted([lower[int(k)] for k in bottom]+[upper[int(k)] for 
+k in top])
+occ=np.zeros(120,bool); occ[dest]=True
+if tuple(occ) not in seen: break
+else: raise RuntimeError('Не удалось получить уникальную сцену')
+seen.add(tuple(occ)); assert n1+2*n2==len(dest) and len(bottom)
+==n1+n2 and set(top)<=set(bottom)
+# При числе контейнеров более 79 повторно
+используются исходные модели.
+perm=np.concatenate([rng.permutation(len(templates)) for _ in range(
+(len(dest)+len(templates)-1)//len(templates))])[:len(dest)]
+out.append(dict(id=f'{split}_{i:02d}',split=split,kind=kind,
+label=label,seed=seed,singles=n1,doubles=n2,dest=dest,
+template_ids=perm.tolist(),truth=np.where(occ,'occupied','free')
+))
+assert len(out)==20
+return out
+scenarios=generate_scenarios()
+manifest=[]
+for sc in scenarios:
+manifest.append({k:v for k,v in sc.items() if k!='truth'})
+(OUTPUT/'scenario_manifest.json').write_text(json.dumps(manifest,
+ensure_ascii=False,indent=2),encoding='utf-8')
+manifest_hash=hashlib.sha256((OUTPUT/'scenario_manifest.json').read_bytes())
+.hexdigest()
+print('20 уникальных новых схем, manifest SHA256:',manifest_hash)
+print('Подбор:',[x['id'] for x in scenarios if x['split']=='tune'])
+print('Контроль:',[x['id'] for x in scenarios if x['split']=='test'])
+def scene_geometry(sc):
+geom=[{**p,'object_index':j} for j,p in enumerate(background)]; 
+assignments=[]
+for dest_idx,template_idx in zip(sc['dest'],sc['template_ids']):
+p=templates[template_idx]; src_idx=source_idx[p['name']]
+mesh=p['mesh'].copy(); mesh.apply_translation(centers[dest_idx]-centers[
+src_idx])
+ix=len(geom); addr=cells.iloc[dest_idx].site_address; 
+name='CTR_'+addr.replace('-','_')
+geom.append({'name':name,'mesh':mesh,'object_index':ix})
+assignments.append(dict(object_index=ix,object_name=name,template=p[
+'name'],site_address=addr,cell_index=dest_idx))
+assert np.allclose(mesh.bounds.mean(axis=0),p['mesh'].bounds.mean(
+axis=0)+centers[dest_idx]-centers[src_idx])
+assert np.allclose(mesh.extents,p['mesh'].extents)
+assert len(geom)==len(background)+len(sc['dest'])
+return geom,pd.DataFrame(assignments)
+def simulate_scene(sc,layout,keep=False):
+global parts,container_obj
+geom,assign=scene_geometry(sc)
+old_parts,old_obj=parts,container_obj
+try:
+parts=geom; container_obj=np.array([p['name'].startswith('CTR_') for p 
+in geom])
+table,ev,scans=simulate(layout,keep=keep)
+placed=move_parts(layout) if keep else None
+return table,ev,scans,placed,assign
+finally:
+parts,container_obj=old_parts,old_obj
+# Проверка геометрии 20 сцен перед подбором.
+for sc in scenarios:
+geom,assign=scene_geometry(sc)
+assert assign.site_address.is_unique and len(assign)==sc['singles']+2*sc[
+'doubles']
+assert len({p['name'] for p in geom})==len(geom)
+print('Геометрия всех сценариев сформирована и проверена.')
+Оценка вариантов и фиксация конфигурации
+Источник: LiDAR_MultiScene_Optimization.ipynb.json, ячейка 8 (нумерация с 0), строки 1–95. Фрагмент строк 803–897 листинга 8 электронного комплекта.
+import importlib.metadata as pkgmeta
+import inspect
+TUNE=[sc for sc in scenarios if sc['split']=='tune']
+TEST=[sc for sc in scenarios if sc['split']=='test']
+# Один проход, четыре варианта на датчик: сдвиг вдоль стороны ±1 м,
+изменение высоты ±0,5 м.
+# Расширение сетки допускается до просмотра
+результатов контрольных сцен.
+REFINE=True
+CACHE=OUTPUT.parent/'cache_multiscene'
+CACHE.mkdir(exist_ok=True)
+signature=dict(version='multi-v1.0',model=sha,manifest=manifest_hash,
+config=CONFIG,scan=SCAN, numpy=np.__version__,pandas=pd.__version__,
+trimesh=pkgmeta.version('trimesh'),embreex=pkgmeta.version('embreex'))
+h=hashlib.sha256(json.dumps(signature,sort_keys=True,default=str).encode()); 
+h.update(local_directions.tobytes()); h.update(selected[POSE_COLS].to_numpy(
+dtype='<f8').tobytes())
+for f in [scene_geometry,simulate_scene,simulate,move_parts,ds_scan_one,
+ds_scan_scene_for_sensor,ds_pose,geometry_support,container_surface_distance
+,evidence,mark_free_grid,ray_box_intervals,classify]:
+try: h.update(inspect.getsource(f).encode())
+except (OSError,TypeError):
+import marshal
+h.update(marshal.dumps(f.__code__))
+CACHE=CACHE/h.hexdigest(); CACHE.mkdir(exist_ok=True)
+def pose_key(a): return hashlib.sha256(a[POSE_COLS].to_numpy(dtype='<f8')
+.tobytes()).hexdigest()
+def valid_layout(a):
+xy=a[['x','y']].to_numpy(); lo=(centers-dimensions/2).min(axis=0); hi=(
+centers+dimensions/2).max(axis=0)
+side=[xy[0,0]<lo[0],xy[1,1]<lo[1],xy[2,1]>hi[1],xy[3,1]<lo[1],xy[4,1]>hi[1],
+xy[5,0]>hi[0]]
+d=np.linalg.norm(xy[:,None]-xy[None,:],axis=2)+np.eye(6)*1e6
+return bool(all(side) and a.height_m.between(6,14).all() and 
+a.tilt_deg.between(5,25).all() and d.min()>=5)
+def calc_metrics(sc,table):
+t=sc['truth']; p=table.state.to_numpy(); known=p!='unknown'; correct=t==p
+oc=int(((t=='occupied')&(p=='occupied')).sum()); fc=int(((t=='free')&(
+p=='free')).sum()); occupied=int((t=='occupied').sum()); 
+free=120-occupied
+return dict(scene=sc['id'],split=sc['split'],kind=sc['kind'],
+truth_occupied=occupied,truth_free=free,occupied=int((p=='occupied')
+.sum()),free=int((p=='free').sum()),unknown=int((~known).sum()),
+correct_known=oc+fc,wrong_known=int((known&~correct).sum()),
+false_free=int(((t=='occupied')&(p=='free')).sum()),false_occupied=int((
+(t=='free')&(p=='occupied')).sum()),occupied_correct=oc,free_correct=fc,
+occupied_recall=oc/occupied,free_recall=fc/free,correct_fraction=(oc+fc)
+/120,known_fraction=float(known.mean()))
+def tune_cached(sc,a):
+assert sc['split']=='tune'
+path=CACHE/f"{sc['id']}_{pose_key(a)}.npz"
+if path.exists():
+try:
+with np.load(path,allow_pickle=False) as d:
+assert np.array_equal(d['pose'],a[POSE_COLS].to_numpy(
+dtype='<f8'))
+ev={k:d[k].copy() for k in ['free_grid','free_ray_counts',
+'quadrant_masks','raw_core_hits']}; support=d['support']
+.copy()
+assert ev['free_grid'].shape==(120,grid_size) and support.shape==(
+120,)
+return classify(ev,support)
+except Exception as e: print('Пересчёт кэша',path.name,e)
+table,ev,*_=simulate_scene(sc,a)
+tmp=path.with_suffix('.tmp')
+with tmp.open('wb') as f: np.savez_compressed(f,pose=a[POSE_COLS].to_numpy(
+dtype='<f8'),support=table.container_points.to_numpy(),**ev)
+os.replace(tmp,path)
+return table
+all_records=[]; rankings=[]; tested={}
+def evaluate_candidate(name,a):
+assert valid_layout(a),name
+key=pose_key(a)
+if key in tested: return tested[key]
+rows=[]
+for sc in TUNE:
+r=calc_metrics(sc,tune_cached(sc,a)); r.update(candidate=name,
+pose_key=key); rows.append(r); all_records.append(r)
+pd.DataFrame(all_records).to_csv(OUTPUT/'tune_metrics_partial.csv',
+index=False,encoding='utf-8-sig')
+df=pd.DataFrame(rows)
+rec=dict(candidate=name,pose_key=key,scenes=len(df),false_free=int(
+df.false_free.sum()),wrong_known=int(df.wrong_known.sum()),
+occupied_correct=int(df.occupied_correct.sum()),worst_correct=int(
+df.correct_known.min()),mean_correct=float(df.correct_fraction.mean()),
+total_correct=int(df.correct_known.sum()),total_unknown=int(
+df.unknown.sum()),worst_occupied_recall=float(df.occupied_recall.min()))
+# Порядок оценки: ложные свободные состояния, общее число ошибок, верно занятые места, худший и общий результаты.
+rec['objective']=(-rec['false_free'],-rec['wrong_known'],rec[
+'occupied_correct'],rec['worst_correct'],rec['total_correct'])
+tested[key]=(rec,a.copy()); rankings.append({k:v for k,v in rec.items() if 
+k!='objective'})
+pd.DataFrame(rankings).to_csv(OUTPUT/'tune_ranking_partial.csv',index=False,
+encoding='utf-8-sig')
+(OUTPUT/'candidate_poses.jsonl').open('a',encoding='utf-8').write(
+json.dumps({'candidate':name,'pose_key':key,'poses':a.to_dict('records')
+},ensure_ascii=False)+'\n')
+print(name, 'верно',rec['total_correct'],'из 1200; худшая',rec[
+'worst_correct'],'из 120; ошибок',rec['wrong_known'],flush=True)
+return rec,a.copy()
+initial=[evaluate_candidate(name,a) for name,a in layouts.items()]
+# Совпадающие конфигурации сохраняют свои названия
+в таблице сравнения.
+initial_df=pd.DataFrame([{**{k:v for k,v in rec.items() if k!='objective'},
+'candidate':name} for name,(rec,a) in zip(layouts,initial)])
+initial_df.to_csv(OUTPUT/'initial_comparison.csv',index=False,
+encoding='utf-8-sig'); display(initial_df)
+current=max(initial,key=lambda q:q[0]['objective'])
+if REFINE and current[0]['total_correct']<1200:
+target=centers[:,:2].mean(axis=0)
+for i in range(6):
+anchor=current[1].copy(); choices=[current]
+for mode,delta in [('along',-1),('along',1),('height',-.5),('height',.5)
+]:
+a=anchor.copy(); row=a.iloc[i].copy()
+if mode=='height': a.loc[i,['z','height_m']]=row[['z','height_m']]
+.astype(float)+delta
+else:
+axis='y' if row.lidar in ['L1','L6'] else 'x'; a.loc[i,axis]
++=delta
+old=np.degrees(np.arctan2(target[1]-row.y,target[0]-row.x)); 
+new=np.degrees(np.arctan2(target[1]-a.loc[i,'y'],target[0]
+-a.loc[i,'x']))
+a.loc[i,'heading_deg']+=new-old
+if valid_layout(a): choices.append(evaluate_candidate(f'local_L{i+1}
+_{mode}_{delta:+g}',a))
+current=max(choices,key=lambda q:q[0]['objective'])
+if current[0]['total_correct']==1200: break
+winner,best_layout=max(tested.values(),key=lambda q:q[0]['objective'])
+assert winner['objective']>=max(q[0]['objective'] for q in initial)
+# Фиксация координат до проверки на контрольных сценах.
+frozen=best_layout.copy(); frozen_key=pose_key(frozen)
+freeze_path=OUTPUT/'universal_sensor_positions.csv'; frozen.to_csv(freeze_path,
+index=False,encoding='utf-8-sig',float_format='%.17g')
+freeze_hash=hashlib.sha256(freeze_path.read_bytes()).hexdigest()
+pd.DataFrame(all_records).to_csv(OUTPUT/'tune_metrics.csv',index=False,
+encoding='utf-8-sig')
+pd.DataFrame(rankings).sort_values(['false_free','wrong_known',
+'occupied_correct','worst_correct','total_correct'],ascending=[True,True,
+False,False,False]).to_csv(OUTPUT/'tune_ranking.csv',index=False,
+encoding='utf-8-sig')
+(OUTPUT/'frozen_selection.json').write_text(json.dumps({'winner':winner,
+'pose_key':frozen_key,'pose_csv_sha256':freeze_hash,'manifest_sha256':manife
+st_hash,'test_used_for_selection':False},ensure_ascii=False,indent=2),
+encoding='utf-8')
+print('Координаты зафиксированы:',winner['candidate'],frozen_key); display(
+frozen)

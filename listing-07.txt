@@ -1,0 +1,294 @@
+Листинг В.7 – Определение заполненности грузовых мест
+Подтверждение занятых мест и лучевое подтверждение свободного объёма. Присвоение одного из трёх состояний.
+Формирование адресов и геометрии мест
+Источник: 3D_Model_neuro.ipynb.json, ячейка 56 (нумерация с 0), строки 1–1424. Фрагмент строк 344–452 листинга 7 электронного комплекта.
+size_file = (
+DATASET_DIR
+/ "center_offset_pipeline"
+/ "geometry_prior"
+/ "size_statistics.csv"
+)
+if not size_file.is_file():
+raise FileNotFoundError(
+"Не найден файл измеренных размеров: "
++ str(size_file)
+)
+sizes = pd.read_csv(
+size_file
+).set_index("dimension")
+LENGTH = float(
+sizes.loc["length_m", "median_m"]
+)
+WIDTH = float(
+sizes.loc["width_m", "median_m"]
+)
+HEIGHT = float(
+sizes.loc["height_m", "median_m"]
+)
+dimensions = np.array([
+WIDTH,
+LENGTH,
+HEIGHT,
+])
+if not np.isfinite(dimensions).all():
+raise ValueError("Некорректные размеры.")
+if np.any(dimensions <= 0):
+raise ValueError("Размеры должны быть положительными.")
+expected_z = (
+ground_z
++ (cells["layer"].to_numpy() - 0.5) * HEIGHT
+)
+if np.max(
+np.abs(cells["z"].to_numpy() - expected_z)
+) > 0.05:
+raise ValueError(
+"Высоты ярусов в плане не соответствуют "
+"основанию и высоте контейнера."
+)
+xs = sorted(cells["x"].unique())
+ys = sorted(cells["y"].unique())
+row_map = {
+value: index + 1
+for index, value in enumerate(xs)
+}
+position_map = {
+value: index + 1
+for index, value in enumerate(ys)
+}
+cells["row"] = cells["x"].map(row_map)
+cells["position"] = cells["y"].map(position_map)
+cells["address"] = [
+f"R{row}-P{position:02d}-L{layer}"
+for row, position, layer in zip(
+cells["row"],
+cells["position"],
+cells["layer"],
+)
+]
+centers = cells[
+["x", "y", "z"]
+].to_numpy(dtype=np.float64)
+half_size = dimensions / 2
+box_low = centers - half_size
+box_high = centers + half_size
+core_low = (
+box_low + CONFIG["cell_inset_m"]
+)
+core_high = (
+box_high - CONFIG["cell_inset_m"]
+)
+if np.any(core_high <= core_low):
+raise ValueError(
+"Слишком большой отступ cell_inset_m."
+)
+print(
+f"Размеры: {LENGTH:.3f} × "
+f"{WIDTH:.3f} × {HEIGHT:.3f} м"
+)
+print("Контейнерных мест:", len(cells))
+print("Рядов:", len(xs))
+print("Позиций вдоль Y:", len(ys))
+Пересечение луча с объёмом и покрытие внутренней области
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 3 (нумерация с 0), строки 1–134. Фрагмент строк 1436–1569 листинга 7 электронного комплекта.
+def ray_box_intervals(
+origin,
+directions,
+lower,
+upper,
+):
+n = len(directions)
+entry = np.full(n, -np.inf)
+exit_ = np.full(n, np.inf)
+for axis in range(3):
+direction = directions[:, axis]
+parallel = np.abs(direction) < 1e-12
+t1 = np.zeros(n)
+t2 = np.zeros(n)
+np.divide(
+lower[axis] - origin[axis],
+direction,
+out=t1,
+where=~parallel,
+)
+np.divide(
+upper[axis] - origin[axis],
+direction,
+out=t2,
+where=~parallel,
+)
+near = np.minimum(t1, t2)
+far = np.maximum(t1, t2)
+near[parallel] = -np.inf
+far[parallel] = np.inf
+if (
+origin[axis] < lower[axis]
+or origin[axis] > upper[axis]
+):
+near[parallel] = np.inf
+far[parallel] = -np.inf
+entry = np.maximum(entry, near)
+exit_ = np.minimum(exit_, far)
+return entry, exit_
+def mark_free_grid(
+free_grid,
+cell_index,
+origin,
+directions,
+start,
+stop,
+):
+lower = core_low[cell_index]
+upper = core_high[cell_index]
+batch_size = CONFIG["ray_sampling_batch"]
+for first in range(
+0,
+len(start),
+batch_size,
+):
+last = first + batch_size
+batch_start = start[first:last]
+batch_stop = stop[first:last]
+batch_directions = directions[first:last]
+lengths = batch_stop - batch_start
+sample_counts = (
+np.ceil(
+lengths
+/ CONFIG["ray_sample_step_m"]
+).astype(np.int64)
++ 1
+)
+offsets = np.arange(
+int(sample_counts.max())
+)
+valid_samples = (
+offsets[None, :]
+< sample_counts[:, None]
+)
+fractions = (
+offsets[None, :]
+/ np.maximum(
+sample_counts[:, None] - 1,
+1,
+)
+)
+distances = (
+batch_start[:, None]
++ fractions * lengths[:, None]
+)
+coordinates = (
+origin[None, None, :]
++ batch_directions[:, None, :]
+* distances[:, :, None]
+)
+coordinates = coordinates[
+valid_samples
+]
+grid_coordinates = np.floor(
+(coordinates - lower)
+/ (upper - lower)
+* grid_shape
+).astype(np.int64)
+grid_coordinates = np.clip(
+grid_coordinates,
+0,
+grid_shape - 1,
+)
+flat = np.ravel_multi_index(
+grid_coordinates.T,
+tuple(grid_shape),
+)
+free_grid[cell_index, flat] = True
+Подсчёт подтверждений, классификация и окончательное уточнение
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 3 (нумерация с 0), строки 177–211. Фрагмент строк 1574–1608 листинга 7 электронного комплекта.
+def evidence(scans):
+free_grid=np.zeros((len(cells),grid_size),bool)
+counts=np.zeros(len(cells),np.int64); masks=np.zeros(len(cells),np.uint8); 
+hits=np.zeros(len(cells),np.int64)
+for origin,directions,ranges in scans:
+directions=np.asarray(directions,dtype=np.float64); ranges=np.asarray(
+ranges,dtype=np.float64)
+origin=np.asarray(origin,dtype=np.float64)
+valid=np.isfinite(ranges)&(ranges>=MIN_RANGE)&(ranges<=MAX_RANGE)
+&np.isfinite(directions).all(axis=1)
+directions=directions[valid]; ranges=ranges[valid]
+if not len(ranges): continue
+assert np.max(np.abs(np.linalg.norm(directions,axis=1)-1))<=.001
+endpoints=origin+directions*ranges[:,None]
+for i,center in enumerate(centers):
+lo,hi=core_low[i],core_high[i]
+hits[i]+=np.all((endpoints>=lo)&(endpoints<=hi),axis=1).sum()
+entry,exit_=ray_box_intervals(origin,directions,lo,hi)
+start=np.maximum(entry,MIN_RANGE); stop=np.minimum(exit_,
+ranges-CONFIG['return_margin_m'])
+traversed=np.isfinite(start)&np.isfinite(stop)&(stop-start>=CONFIG[
+'min_free_segment_m'])
+n=int(traversed.sum()); counts[i]+=n
+if n:
+q=int(origin[0]>=center[0])+2*int(origin[1]>=center[1]); masks[
+i]|=1<<q
+mark_free_grid(free_grid,i,origin,directions[traversed],start[
+traversed],stop[traversed])
+return dict(free_grid=free_grid,free_ray_counts=counts,quadrant_masks=masks,
+raw_core_hits=hits)
+def classify(ev,support):
+t=cells.copy(); support=np.asarray(support,dtype=int)
+t['container_points']=support; t['free_rays']=ev['free_ray_counts']; t[
+'free_quadrants']=[int(x).bit_count() for x in ev['quadrant_masks']]
+t['free_grid_fraction']=ev['free_grid'].mean(axis=1); t['raw_core_hits']=ev[
+'raw_core_hits']
+occ=support>=CONFIG['occupied_points_required']
+free=(t.free_rays>=CONFIG['free_rays_required'])&(t.free_quadrants>=CONFIG[
+'free_quadrants_required'])&(t.free_grid_fraction>=CONFIG[
+'free_grid_fraction_required'])&(t.raw_core_hits==0)
+t['state']=np.select([occ&~free,free&(support==0)],['occupied','free'],
+default='unknown')
+t['reason']=np.select([occ&free,occ,free&(support==0),support>0,
+t.raw_core_hits>0],['occupied_free_conflict','container_surface_support'
+,'distributed_ray_evidence','weak_container_support',
+'returns_inside_cell'],default='insufficient_evidence')
+for _,g in t.groupby('slot'):
+lo=g.index[g.layer==1][0]; hi=g.index[g.layer==2][0]
+if t.at[lo,'state']=='free' and t.at[hi,'state']=='occupied': t.loc[lo,[
+'state','reason']]=['unknown','stack_consistency_conflict']
+return t
+Формирование карты и её уточнение
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 7 (нумерация с 0), строки 254–284. Фрагмент строк 1613–1643 листинга 7 электронного комплекта.
+def make_map(x,labels,geo,ev):
+# Опорные точки: порог расстояния и разность
+расстояний до двух ближайших поверхностей.
+_,near,best,second,_=geo
+good=(labels[x['selected']]>=0)&(best<=CONFIG['surface_tolerance_m'])&(
+second-best>=CONFIG['assignment_margin_m'])
+return classify(ev,np.bincount(near[good],minlength=120))
+def refine_occupancy(base):
+# Эталонная разметка исключена из входных данных.
+assert 'truth_state' not in base.columns
+t=base.copy(deep=True)
+p=FROZEN_REFINEMENT
+safe=(t.state=='unknown') & (t.container_points==0) & (t.raw_core_hits==0) 
+& (t.free_rays>=p['min_rays'])
+evidence=((t.free_quadrants>=p['min_quadrants']) & (t.free_grid_fraction>=p[
+'min_grid_fraction'])) | ((t.free_quadrants>=p['alternative_min_quadrant
+s']) & (t.free_grid_fraction>=p['alternative_min_grid_fraction']))
+t.loc[safe & evidence,['state','reason']]=['free','refined_ray_evidence']
+# Проверка согласованности состояний ярусов.
+for _,g in t.groupby('slot'):
+lo=g.index[g.layer==1][0]; hi=g.index[g.layer==2][0]
+if t.at[lo,'state']=='free' and t.at[hi,'state']=='occupied':
+t.loc[lo,['state','reason']]=['unknown','stack_consistency_conflict'
+]
+# Дополнительное правило для мест с высокой плотностью лучей.
+mask=(t.state.eq('unknown') & t.container_points.eq(0) & t.raw_core_hits.eq(
+0)
+& t.free_rays.ge(p['dense_min_rays']) & t.free_quadrants.ge(p[
+'dense_min_quadrants'])
+& t.free_grid_fraction.ge(p['dense_min_grid_fraction']))
+t.loc[mask,['state','reason']]=['free','dense_ray_evidence']
+for _,g in t.groupby('slot'):
+lo=g.index[g.layer==1][0]; hi=g.index[g.layer==2][0]
+if t.at[lo,'state']=='free' and t.at[hi,'state']=='occupied':
+t.loc[lo,['state','reason']]=['unknown','stack_consistency_conflict'
+]
+changed=t.state!=base.state
+assert ((base.state[changed]=='unknown') & (t.state[changed]=='free')).all()
+return t

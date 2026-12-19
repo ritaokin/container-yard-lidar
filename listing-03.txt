@@ -1,0 +1,323 @@
+Листинг В.3 – Подготовка обучающей выборки
+Перенос эталонной разметки, вычисление целевых смещений и формирование перекрывающихся блоков.
+Эталонные идентификаторы и подготовка центров
+Источник: 3D_Model_neuro.ipynb.json, ячейка 7 (нумерация с 0), строки 1–774. Фрагмент строк 161–343 листинга 3 электронного комплекта.
+# Проверка таблицы и перенос идентификаторов
+print("[2/6] Проверка объектов и связей...")
+required_columns = {
+"object_index",
+"object_name",
+}
+if not required_columns.issubset(table.columns):
+raise ValueError(
+"В таблице нет object_index / object_name."
+)
+if (
+table["object_index"].isna().any()
+or table["object_name"].isna().any()
+or table["object_index"].duplicated().any()
+):
+raise ValueError(
+"В таблице есть пустые значения "
+"или повторяющиеся ID."
+)
+table["object_index"] = integer_vector(
+table["object_index"].to_numpy(),
+"table.object_index",
+)
+known_ids = table["object_index"].to_numpy()
+if not np.isin(raw_object, known_ids).all():
+raise ValueError(
+"В облаке есть ID, отсутствующие в таблице."
+)
+# Идентификаторы контейнеров определяются
+# по именам объектов в таблице сцены.
+is_container_row = (
+table["object_name"]
+.astype(str)
+.str.fullmatch(r"CTR_[A-Z]\d{2}_L[12]")
+)
+unexpected_container_names = (
+table["object_name"]
+.astype(str)
+.str.startswith("CTR_")
+& ~is_container_row
+)
+if unexpected_container_names.any():
+raise ValueError(
+"Найдены имена CTR_ неизвестного формата:\n"
++ table.loc[
+unexpected_container_names,
+"object_name",
+].to_string(index=False)
+)
+container_ids = table.loc[
+is_container_row,
+"object_index",
+].to_numpy(dtype=np.int64)
+if len(container_ids) == 0:
+raise ValueError("Контейнеры не найдены.")
+n_prepared = len(prepared_xyz)
+if np.any(raw_to_processed >= n_prepared):
+raise ValueError(
+"Индекс raw_to_processed вне диапазона."
+)
+if np.any(raw_to_voxel >= len(voxel_to_processed)):
+raise ValueError(
+"Индекс raw_to_voxel вне диапазона."
+)
+if np.any(voxel_to_processed >= n_prepared):
+raise ValueError(
+"Индекс voxel_to_processed вне диапазона."
+)
+has_voxel = raw_to_voxel >= 0
+composed = np.full(
+len(raw_xyz),
+-1,
+dtype=np.int64,
+)
+composed[has_voxel] = voxel_to_processed[
+raw_to_voxel[has_voxel]
+]
+kept = raw_to_processed >= 0
+composed_kept = composed >= 0
+if not np.array_equal(kept, composed_kept):
+raise ValueError(
+"Не согласованы маски сохранённых точек."
+)
+if not np.array_equal(
+raw_to_processed[kept],
+composed[kept],
+):
+raise ValueError(
+"Не согласованы индексы двух путей обработки."
+)
+pairs = np.unique(
+np.column_stack([
+raw_to_processed[kept],
+raw_object[kept],
+]),
+axis=0,
+)
+ids_per_point = np.bincount(
+pairs[:, 0],
+minlength=n_prepared,
+)
+if np.any(ids_per_point == 0):
+raise ValueError(
+"У части обработанных точек нет источника."
+)
+if np.any(ids_per_point > 1):
+raise ValueError(
+"Обнаружены смешанные воксели. "
+"Автоматическое назначение ID остановлено."
+)
+prepared_object = np.empty(
+n_prepared,
+dtype=np.int64,
+)
+prepared_object[pairs[:, 0]] = pairs[:, 1]
+# Расчёт центров по исходному облаку
+print("[3/6] Вычисление центров контейнеров...")
+raw_container_mask = np.isin(
+raw_object,
+container_ids,
+)
+observed_ids, inverse, counts = np.unique(
+raw_object[raw_container_mask],
+return_inverse=True,
+return_counts=True,
+)
+if len(observed_ids) == 0:
+raise ValueError(
+"В исходном облаке нет точек контейнеров."
+)
+coordinate_sums = np.zeros(
+(len(observed_ids), 3),
+dtype=np.float64,
+)
+np.add.at(
+coordinate_sums,
+inverse,
+raw_xyz[raw_container_mask],
+)
+centers = coordinate_sums / counts[:, None]
+# Единые центры для исходных и обработанных точек.
+# Центры рассчитываются по исходному облаку.
+Формирование целевых меток и смещений
+Источник: 3D_Model_neuro.ipynb.json, ячейка 7 (нумерация с 0), строки 1–774. Фрагмент строк 346–421 листинга 3 электронного комплекта.
+def build_targets(points, object_ids):
+mask = np.isin(
+object_ids,
+observed_ids,
+)
+# Класс 0 – контейнер, класс 1 – фон.
+semantic_binary = np.where(
+mask,
+0,
+1,
+).astype(np.int64)
+instance_ids = np.full(
+len(points),
+-1,
+dtype=np.int64,
+)
+instance_ids[mask] = object_ids[mask]
+offsets = np.zeros(
+(len(points), 3),
+dtype=np.float32,
+)
+center_rows = np.searchsorted(
+observed_ids,
+object_ids[mask],
+)
+offsets[mask] = (
+centers[center_rows] - points[mask]
+).astype(np.float32)
+if mask.any():
+reconstruction_error = np.linalg.norm(
+points[mask]
++ offsets[mask]
+- centers[center_rows],
+axis=1,
+)
+max_error = float(
+reconstruction_error.max()
+)
+if max_error > 1e-4:
+raise ValueError(
+"Ошибка вычисления целевых смещений: "
+f"{max_error:.6g} м."
+)
+else:
+max_error = 0.0
+return {
+"semantic_binary": semantic_binary,
+"instance_ids": instance_ids,
+"target_offsets": offsets,
+"offset_valid_mask": mask,
+"height_above_ground": (
+points[:, 2] - ground_z
+).astype(np.float32),
+}, max_error
+raw_targets, raw_error = build_targets(
+raw_xyz,
+raw_object,
+)
+prepared_targets, prepared_error = build_targets(
+prepared_xyz,
+prepared_object,
+)
+Создание блоков и упаковка индексов
+Источник: 3D_Model_neuro.ipynb.json, ячейка 10 (нумерация с 0), строки 1–496. Фрагмент строк 994–1141 листинга 3 электронного комплекта.
+print("\nСоздание блоков...")
+xy_min = xyz[:, :2].min(axis=0)
+xy_max = xyz[:, :2].max(axis=0)
+grid_origin = (
+np.floor(
+xy_min / BLOCK_STRIDE_M
+)
+* BLOCK_STRIDE_M
+)
+grid_counts = (
+np.floor(
+(xy_max - grid_origin)
+/ BLOCK_STRIDE_M
+).astype(np.int64)
++ 1
+)
+coverage = np.zeros(
+n,
+dtype=np.int32,
+)
+block_indices = []
+block_origins = []
+records = []
+for ix in range(int(grid_counts[0])):
+x0 = (
+grid_origin[0]
++ ix * BLOCK_STRIDE_M
+)
+x_mask = (
+(xyz[:, 0] >= x0)
+& (xyz[:, 0] < x0 + BLOCK_SIZE_M)
+)
+if not x_mask.any():
+continue
+for iy in range(int(grid_counts[1])):
+y0 = (
+grid_origin[1]
++ iy * BLOCK_STRIDE_M
+)
+mask = (
+x_mask
+& (xyz[:, 1] >= y0)
+& (xyz[:, 1] < y0 + BLOCK_SIZE_M)
+)
+rows = np.flatnonzero(mask)
+# Малые блоки сохраняются
+# для полного покрытия сцены.
+if len(rows) == 0:
+continue
+block_id = len(block_indices)
+block_indices.append(
+rows.astype(np.int64)
+)
+block_origins.append(
+[x0, y0, ground_z]
+)
+coverage[rows] += 1
+container_rows = rows[
+offset_valid[rows]
+]
+records.append({
+"block_id": block_id,
+"origin_x": x0,
+"origin_y": y0,
+"origin_z": ground_z,
+"points": len(rows),
+"container_points": len(container_rows),
+"other_points": int(
+(semantic[rows] == 1).sum()
+),
+"container_instances": len(
+np.unique(instance[container_rows])
+),
+})
+if not block_indices:
+raise RuntimeError("Не удалось создать блоки.")
+uncovered = int(
+np.count_nonzero(coverage == 0)
+)
+if uncovered:
+raise RuntimeError(
+f"Не покрыто блоками {uncovered} точек. "
+"Результат не сохранён."
+)
+# Упаковка индексов блоков
+lengths = np.array(
+[len(rows) for rows in block_indices],
+dtype=np.int64,
+)
+block_ptr = np.concatenate([
+np.array([0], dtype=np.int64),
+np.cumsum(lengths, dtype=np.int64),
+])
+row_indices = np.concatenate(
+block_indices
+)
+block_origins = np.asarray(
+block_origins,
+dtype=np.float64,
+)
+block_table = pd.DataFrame(records)
+# Извлечение блока b:
+#
+# rows = row_indices[
+# block_ptr[b]:block_ptr[b + 1]
+# ]
+#
+# local_xyz = xyz[rows] - block_origins[b]
+#
+# Целевые смещения не зависят
+# от переноса начала координат.

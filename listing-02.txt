@@ -1,0 +1,121 @@
+Листинг В.2 – Формирование и предварительная обработка облака точек
+Ограничение области обработки, воксельное прореживание, оценка и удаление плоскости земли.
+Область обработки исходной сцены
+Источник: 3Dmodel.ipynb.json, ячейка 30 (нумерация с 0), строки 462–730. Фрагмент строк 12–57 листинга 2 электронного комплекта.
+def ds_processing_roi(root, ground_z):
+cells_path = root / "storage_cells.csv"
+assumptions_path = root / "scene_assumptions.json"
+if (
+not cells_path.is_file()
+or not assumptions_path.is_file()
+):
+raise FileNotFoundError(
+"Для фиксированной зоны обработки нужны "
+"storage_cells.csv и scene_assumptions.json "
+"из исходного расчёта."
+)
+cells = pd.read_csv(cells_path)
+assumptions = json.loads(
+assumptions_path.read_text(
+encoding="utf-8"
+)
+)
+dimensions = np.asarray(
+assumptions["median_dimensions_xyz"],
+dtype=float,
+)
+margin = SCAN["roi_margin_xy_m"]
+lower = np.array([
+cells["x"].min() - dimensions[0] / 2 - margin,
+cells["y"].min() - dimensions[1] / 2 - margin,
+ground_z - 0.30,
+])
+upper = np.array([
+cells["x"].max() + dimensions[0] / 2 + margin,
+cells["y"].max() + dimensions[1] / 2 + margin,
+cells["z"].max() + dimensions[2] / 2 + 0.50,
+])
+return np.array([
+lower, upper
+])
+Предобработка в окончательной проверочной серии
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 7 (нумерация с 0), строки 1–70. Фрагмент строк 279–348 листинга 2 электронного комплекта.
+def ds_voxelize(points, sensor_indices, origin):
+size = float(SCAN['voxel_size_m'])
+if size <= 0:
+raise ValueError('voxel_size_m должен быть положительным.')
+keys = np.floor((points - origin) / size).astype(np.int64)
+_, inverse = np.unique(keys, axis=0, return_inverse=True)
+count = np.bincount(inverse)
+centroids = np.column_stack([np.bincount(inverse, weights=points[:, axis]) 
+/ count for axis in range(3)])
+sensor_mask = np.zeros(len(count), dtype=np.uint64)
+sensor_bits = np.left_shift(np.uint64(1), sensor_indices.astype(np.uint64))
+np.bitwise_or.at(sensor_mask, inverse, sensor_bits)
+return (centroids, count, sensor_mask, inverse)
+def ds_fit_ground(points, ground_z, rng):
+candidates = points[np.abs(points[:, 2] - ground_z) <= SCAN[
+'ground_candidate_band_m']]
+fallback = np.array([0.0, 0.0, 1.0, -ground_z])
+if len(candidates) < SCAN['ground_min_inliers']:
+return (fallback, {'method': 'calibrated_horizontal_plane', 'reason': 
+'Недостаточно низких точек для RANSAC', 'candidate_points': len(
+candidates)})
+if len(candidates) > SCAN['ransac_max_points']:
+indices = rng.choice(len(candidates), int(SCAN['ransac_max_points']), 
+replace=False)
+candidates = candidates[indices]
+center_xy = np.median(candidates[:, :2], axis=0)
+best_plane = None
+best_mask = None
+best_count = 0
+cosine_limit = np.cos(np.deg2rad(SCAN['ground_max_tilt_deg']))
+for _ in range(int(SCAN['ransac_iterations'])):
+sample = candidates[rng.choice(len(candidates), 3, replace=False)]
+normal = np.cross(sample[1] - sample[0], sample[2] - sample[0])
+length = np.linalg.norm(normal)
+if length < 1e-10:
+continue
+normal /= length
+if normal[2] < 0:
+normal *= -1
+if normal[2] < cosine_limit:
+continue
+offset = -np.dot(normal, sample[0])
+predicted_ground = -(normal[0] * center_xy[0] + normal[1] * center_xy[1]
++ offset) / normal[2]
+if abs(predicted_ground - ground_z) > SCAN['ground_max_height_error_m']:
+continue
+distances = np.abs(candidates @ normal + offset)
+mask = distances <= SCAN['ransac_threshold_m']
+count = int(mask.sum())
+if count > best_count:
+best_count = count
+best_mask = mask
+best_plane = np.r_[normal, offset]
+if best_plane is None or best_count < SCAN['ground_min_inliers']:
+return (fallback, {'method': 'calibrated_horizontal_plane', 'reason': 
+'Допустимая плоскость RANSAC не найдена', 'candidate_points': len(
+candidates)})
+inliers = candidates[best_mask]
+center = inliers.mean(axis=0)
+_, _, vectors = np.linalg.svd(inliers - center, full_matrices=False)
+normal = vectors[-1]
+if normal[2] < 0:
+normal *= -1
+offset = -np.dot(normal, center)
+predicted_ground = -(normal[0] * center_xy[0] + normal[1] * center_xy[1] + 
+offset) / normal[2] if normal[2] > 1e-10 else np.inf
+if normal[2] >= cosine_limit and abs(predicted_ground - ground_z) <= SCAN[
+'ground_max_height_error_m']:
+best_plane = np.r_[normal, offset]
+return (best_plane, {'method': 'height_constrained_RANSAC', 
+'candidate_points': len(candidates), 'best_inliers': best_count})
+def preprocess(raw,sensor):
+inside=np.flatnonzero(np.all((raw>=roi[0])&(raw<=roi[1]),axis=1))
+v,n,mask,inv=ds_voxelize(raw[inside],sensor[inside],roi[0])
+plane,info=ds_fit_ground(v,ground_z,np.random.default_rng(42))
+keep=(v@plane[:3]+plane[3])>SCAN['ground_remove_distance_m']
+v2p=np.full(len(v),-1,dtype=np.int64); v2p[keep]=np.arange(keep.sum())
+r2p=np.full(len(raw),-1,dtype=np.int64); r2p[inside]=v2p[inv]
+return v[keep],r2p,plane

@@ -1,0 +1,442 @@
+Листинг В.9 – Веб-приложение контроля заполненности и сверки с TOS
+Определение адресов, построение карты, сопоставление с TOS, журнал и демонстрация модельных операций. Приложение V21 использует сохранённые результаты.
+Привязка объектов к адресам и построение карты
+Источник: Архив V21: container_yard_diploma/app.py. Фрагмент строк 424–553 листинга 9 электронного комплекта.
+def assign_objects(points, mapping, min_points, calibration, max_distance):
+required = {"row", "position", "center_x", "center_y", "ground_z"}
+if not required.issubset(calibration.columns):
+raise ValueError("В калибровке нужны row, position, center_x, center_y, 
+ground_z.")
+cal = calibration.copy()
+for key in ("row", "position"):
+cal[key] = cal[key].astype(str).str.strip().str.upper()
+for key in ("center_x", "center_y", "ground_z"):
+cal[key] = pd.to_numeric(cal[key], errors="coerce")
+expected = {(f"R{r}", f"P{p:02d}") for r in range(1,6) for p in range(1,13)}
+if len(cal) != 60 or set(zip(cal.row, cal.position)) != expected or not 
+np.isfinite(cal[["center_x", "center_y", "ground_z"]].to_numpy()).all():
+raise ValueError("Калибровка должна содержать 60 уникальных позиций с 
+числовыми координатами.")
+centers = cal[["center_x", "center_y"]].to_numpy(dtype=float)
+records = []
+for oid, group in points.groupby("object_id"):
+x, y, z = group[["x", "y", "z"]].median()
+count = len(group)
+distances = np.linalg.norm(centers - [x, y], axis=1)
+idx = int(distances.argmin())
+distance = float(distances[idx])
+slot = cal.iloc[idx]
+height = z - slot.ground_z
+row, position = slot.row, slot.position
+tier = 1 if -0.3 <= height < 2.591 else 2 if 2.591 <= height <= 5.35 
+else None
+status = "Адрес определён"
+reason = f"Расстояние до центра позиции: {distance:.2f} м; высота над 
+основанием: {height:.2f} м"
+if distance > max_distance:
+status = "Не определён адрес"
+reason += f"; превышен порог {max_distance:.2f} м"
+elif tier is None:
+status = "Не определён ярус"
+elif count < min_points:
+status = "Требует проверки"
+reason += f"; в группе {count} точек, минимум {min_points}"
+cid = mapping.get(int(oid), "")
+records.append(dict(object_id=int(oid), container_id=cid,
+container_id_status="Подтверждён" if cid else "Не 
+подтверждён",
+row=row, position=position, tier=tier, 
+point_count=count,
+center_x=float(x), center_y=float(y), 
+center_z=float(z),
+distance_to_slot_m=distance, status=status, 
+reason=reason))
+return pd.DataFrame(records, columns=["object_id", "container_id", 
+"container_id_status", "row", "position", "tier", "point_count", 
+"center_x", "center_y", "center_z", "distance_to_slot_m", "status", 
+"reason"])
+def build_slots(objects, covered, assume_full, occupancy_evidence=None):
+slots = []
+occupancy_evidence = occupancy_evidence or {}
+for ri in range(1, 6):
+for ci in range(1, 13):
+r, p = f"R{ri}", f"P{ci:02d}"
+for tier in (1, 2):
+all_hits = objects[
+(objects.row == r) & (objects.position == p) & (
+objects.tier == tier)
+]
+hits = all_hits[all_hits.status == "Адрес определён"]
+uncertain_hits = all_hits[all_hits.status != "Адрес определён"]
+evidence_state = occupancy_evidence.get((r, p, tier))
+object_ids = ", ".join(str(int(v)) for v in all_hits.object_id.t
+olist())
+if evidence_state == "occupied":
+if len(hits) == 1 and len(uncertain_hits) == 0:
+object_id = str(hits.iloc[0].object_id)
+container_id = hits.iloc[0].container_id
+reason = "Место занято: подтверждено поверхностными 
+точками; object_id сопоставлен с адресом"
+else:
+object_id = object_ids
+container_id = ""
+if len(all_hits) == 0:
+reason = "Место занято по карте шести лидаров; 
+object_id PTv3 не сопоставлен с этим адресом"
+else:
+reason = "Место занято по карте шести лидаров; 
+сопоставление object_id с адресом требует проверки"
+state = "Занято"
+elif evidence_state == "free":
+if len(all_hits) > 0:
+state = "Недостаточно данных"
+object_id = object_ids
+container_id = ""
+reason = "Расхождение: лучевые данные показывают 
+свободный объём, но PTv3-группа привязана к этому месту"
+else:
+state, object_id, container_id = "Свободно", "", ""
+reason = "Свободно: получено лучевое подтверждение по 
+карте сканирования"
+elif evidence_state == "unknown":
+if len(hits) == 1 and len(uncertain_hits) == 0:
+state = "Занято"
+object_id = str(hits.iloc[0].object_id)
+container_id = hits.iloc[0].container_id
+reason = "Объектная группа обнаружена; лучевых данных 
+недостаточно для подтверждения свободного состояния"
+elif len(all_hits) > 0:
+state = "Недостаточно данных"
+object_id = object_ids
+container_id = ""
+reason = "Недостаточно данных для однозначной привязки 
+обнаруженной объектной группы"
+else:
+state, object_id, container_id = "Недостаточно данных", 
+"", ""
+reason = "Шесть LiDAR не дали достаточного 
+подтверждения ни занятости, ни свободного состояния"
+elif len(hits) == 1 and len(uncertain_hits) == 0:
+state, object_id, container_id = "Занято", str(hits.iloc[0]
+.object_id), hits.iloc[0].container_id
+reason = (
+"Объектная группа обнаружена; связанный номер указан"
+if str(hits.iloc[0].container_id).strip()
+else "Объектная группа обнаружена; физический номер не 
+подтверждён"
+)
+elif len(hits) > 1:
+state, object_id, container_id = "Недостаточно данных", ", 
+".join(map(str, hits.object_id.tolist())), ""
+reason = "К одному адресу привязано несколько объектных 
+групп"
+elif len(uncertain_hits) > 0:
+state = "Недостаточно данных"
+object_id = ", ".join(map(str, uncertain_hits.object_id.toli
+st()))
+container_id = ""
+reason = "Объект обнаружен, но не прошёл проверку качества 
+привязки"
+elif assume_full or (r, p) in covered or (r, p, tier) in 
+covered:
+state, object_id, container_id = "Свободно", "", ""
+reason = "Покрытие подтверждено, объект не обнаружен"
+else:
+state, object_id, container_id = "Недостаточно данных", "", 
+""
+reason = "Нет подтверждения покрытия"
+slots.append({
+"address": f"{r}-{p}-{tier}", "row": r, "position": p,
+"tier": tier, "state": state, "object_id": object_id,
+"container_id": container_id, "reason": reason
+})
+result = pd.DataFrame(slots)
+for _, pair in result.groupby(["row", "position"]):
+lo=pair.index[pair.tier.eq(1)][0]
+hi=pair.index[pair.tier.eq(2)][0]
+if result.at[lo,"state"]=="Свободно" and result.at[hi,"state"]
+=="Занято":
+result.loc[lo,["state","reason"]]=["Недостаточно данных",
+"Противоречие ярусов: над свободным местом обнаружен контейнер"]
+return result
+Сверка с TOS, журнал и выгрузка отчёта
+Источник: Архив V21: container_yard_diploma/app.py. Фрагмент строк 554–664 листинга 9 электронного комплекта.
+def compare_tos(slots, tos):
+"""Сверяет адреса. В TOS допускается выгрузка только занятых мест:
+отсутствие адреса или строка с пустым номером означает свободное место.
+"""
+if not {"address", "container_id"}.issubset(tos.columns):
+raise ValueError("В TOS CSV необходимы столбцы address и container_id.")
+t = tos[["address", "container_id"]].copy()
+t["address"] = t.address.map(site_key)
+t["container_id"] = t.container_id.fillna("").astype(str).str.strip()
+if (t["address"] == "").any():
+raise ValueError("В TOS найдены строки без адреса.")
+duplicate_addresses = sorted(t[t.address.duplicated(keep=False)]
+.address.unique().tolist())
+t = t.drop_duplicates("address", keep=False).copy()
+t["tos_record_present"] = True
+result = slots.copy()
+result["address_key"] = result.address.str.upper()
+result = result.merge(t, left_on="address_key", right_on="address", 
+how="left", suffixes=("", "_tos"))
+result["container_id_tos"] = result["container_id_tos"].fillna("")
+result["tos_record_present"] = result["tos_record_present"].eq(True)
+result["tos_state"] = result.apply(
+lambda row: "Свободно" if not row.tos_record_present
+else ("Занято" if row.container_id_tos else "Свободно"), axis=1
+)
+def has_text(value):
+return value is not None and pd.notna(value) and str(value).strip()
+.lower() not in {"", "nan", "none"}
+def compare(row):
+if row.address.upper() in duplicate_addresses:
+return "Дубликат адреса в TOS"
+if row.state == "Недостаточно данных":
+return "Недостаточно данных для сравнения"
+has_object = has_text(row.object_id)
+has_cloud_id = has_text(row.container_id)
+has_tos_id = has_text(row.container_id_tos)
+if row.state != row.tos_state:
+if row.state == "Занято":
+if has_object:
+return "Объект PTv3 обнаружен, но адрес отсутствует в TOS"
+return "Занято по LiDAR, в TOS место свободно"
+return "TOS указывает контейнер, LiDAR считает место свободным"
+if row.state == "Занято":
+if not has_object:
+return "Занято по LiDAR; объект PTv3 не выделен"
+if not has_cloud_id:
+return "Объект PTv3 выделен; физический номер не связан"
+if not has_tos_id:
+return "В TOS не указан физический номер контейнера"
+if str(row.container_id).strip().upper() != str(row.container_id_tos
+).strip().upper():
+return "Номер контейнера не совпадает"
+return "Совпадение"
+result["result"] = result.apply(compare, axis=1)
+result["needs_check"] = result.result != "Совпадение"
+return result.drop(columns=["address_key", "address_tos"], errors="ignore"),
+duplicate_addresses
+def make_validation_log(objects, slots, comparison, invalid_rows):
+issues = []
+if invalid_rows:
+issues.append({"type": "Некорректные строки облака", "object_id": "", 
+"address": "",
+"details": f"Строк пропущено из-за пустых или нечисловых 
+координат/меток: {invalid_rows}",
+"action": "Проверить исходный CSV"})
+for _, obj in objects.iterrows():
+if obj.status != "Адрес определён":
+issues.append({"type": obj.status, "object_id": obj.object_id, 
+"address": "",
+"details": obj.reason, "action": "Проверить 
+сегментацию и координаты объекта"})
+if not str(obj.get("container_id", "")).strip():
+address = (f"{obj.get('row', '')}-{obj.get('position', '')}-{
+obj.get('tier', '')}"
+if obj.get("row") and obj.get("position") and pd.notna(
+obj.get("tier")) else "")
+issues.append({"type": "Не подтверждён физический номер контейнера",
+"object_id": obj.object_id, "address": address,
+"details": "Связь метки объекта (object_id) с 
+номером контейнера (container_id) отсутствует.",
+"action": "Уточнить номер по маркировке и дополнить 
+файл связи"})
+duplicated = slots[slots.object_id.astype(str).str.contains(",", 
+regex=False)]
+for _, item in duplicated.iterrows():
+issues.append({"type": "Несколько объектов на одном адресе", 
+"object_id": item.object_id,
+"address": item.address, "details": item.reason,
+"action": "Проверить разделение и объединение объектных 
+групп"})
+if comparison is not None:
+action_by_result = {
+"Недостаточно данных для сравнения": "Проверить видимость места и 
+карту покрытия шести LiDAR",
+"Занято по LiDAR; объект PTv3 не выделен": "Проверить исходное 
+облако и сегментацию PTv3 в этом месте",
+"Объект PTv3 выделен; физический номер не связан": "Уточнить 
+маркировку и дополнить таблицу метка объекта (object_id) → 
+номер контейнера (container_id)",
+"Номер контейнера не совпадает": "Сверить физическую маркировку 
+контейнера с записью TOS",
+"TOS указывает контейнер, LiDAR считает место свободным": 
+"Проверить запись TOS и лучевые данные по адресу",
+"Занято по LiDAR, в TOS место свободно": "Проверить занятость места 
+и актуальность выгрузки TOS",
+"Объект PTv3 обнаружен, но адрес отсутствует в TOS": "Проверить 
+адрес объекта и выгрузку TOS",
+"Дубликат адреса в TOS": "Исправить повторяющийся адрес в выгрузке 
+TOS",
+}
+for _, item in comparison[comparison.needs_check].iterrows():
+issues.append({"type": item.result, "object_id": item.object_id,
+"address": item.address,
+"details": f"Состояние карты: {item.state}; 
+состояние TOS: {item.tos_state}; "
+f"номер по облаку: {item.container_id or 
+'не установлен'}; "
+f"номер TOS: {item.container_id_tos or 
+'не указан'}",
+"action": action_by_result.get(item.result, 
+"Проверить грузовое место и исходные данные")})
+return pd.DataFrame(issues, columns=["type", "object_id", "address", 
+"details", "action"])
+def excel_report(slots, objects, comparison, log):
+buffer = BytesIO()
+with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+russian_table(slots).to_excel(writer, sheet_name="Карта площадки", 
+index=False)
+russian_table(objects).to_excel(writer, sheet_name="Выделенные объекты",
+index=False)
+if comparison is not None:
+russian_table(comparison).to_excel(writer, sheet_name="Сверка с 
+учётной таблицей", index=False)
+russian_table(log).to_excel(writer, sheet_name="Журнал проверок", 
+index=False)
+return buffer.getvalue()
+Уточнение карты по сохранённым данным
+Источник: Архив V21: container_yard_diploma/occupancy_v14.py. Фрагмент строк 1339–1418 листинга 9 электронного комплекта.
+def site_key(value):
+m = re.fullmatch(r"R([1-5])-P(0?[1-9]|1[0-2])-([12])", str(value).strip()
+.upper())
+if not m:
+raise ValueError(f"Недопустимый адрес площадки: {value}")
+r,p,t = map(int,m.groups())
+return f"R{r}-P{p:02d}-{t}"
+def normalize_evidence(frame):
+"""Use explicit site_address rather than internal (reversed) position; no 
+guesses."""
+if "site_address" in frame:
+keys = frame.site_address.map(site_key)
+if "address" in frame:
+for src,dst in zip(frame.address,keys):
+m=re.fullmatch(r"R([1-5])-P(0?[1-9]|1[0-2])-L([12])",str(src)
+.strip().upper())
+if m:
+r,p,t=map(int,m.groups())
+if dst != f"R{r}-P{13-p:02d}-{t}":
+raise ValueError("Несогласованность внутренних адресов 
+и site_address.")
+elif {"row","position","tier"}.issubset(frame):
+keys = pd.Series([site_key(f"{r}-{p}-{t}") for r,p,t in zip(frame.row,
+frame.position,frame.tier)],index=frame.index)
+if "source_address" in frame:
+for src,dst in zip(frame.source_address,keys):
+m=re.fullmatch(r"R([1-5])-P(0?[1-9]|1[0-2])-L([12])",str(src)
+.strip().upper())
+if not m:
+raise ValueError("Некорректный source_address.")
+r,p,t=map(int,m.groups())
+if dst != f"R{r}-P{13-p:02d}-{t}":
+raise ValueError("Несогласованность source_address и адреса 
+площадки.")
+else:
+raise ValueError("Нужен site_address или row, position, tier в 
+адресации площадки.")
+if keys.duplicated().any():
+raise ValueError("В карте состояний есть повторяющиеся адреса.")
+if "state" not in frame:
+raise ValueError("В карте отсутствует state.")
+t=pd.DataFrame({"site_address":keys,"state":frame.state.astype(str)
+.str.strip().str.lower().map(STATE_MAP)})
+if t.state.isna().any():
+raise ValueError("В карте есть неизвестное обозначение состояния.")
+t["row"]=keys.str.split("-").str[0]
+t["position"]=keys.str.split("-").str[1]
+t["tier"]=keys.str.split("-").str[2].astype(int)
+t["reason"]=frame["reason"] if "reason" in frame else ""
+for k in REQUIRED:
+t[k]=pd.to_numeric(frame[k],errors="coerce") if k in frame else np.nan
+return t.reset_index(drop=True)
+def refine_evidence(frame):
+t=normalize_evidence(frame)
+t["state_before"]=t.state
+# Отсутствующие измерения не заменяются нулём.
+good=t[list(REQUIRED)].notna().all(axis=1)
+good &= np.isfinite(t[list(REQUIRED)]).all(axis=1)
+good &= t.free_grid_fraction.between(0,1) & t.free_quadrants.between(0,4)
+safe=good & t.state.eq("unknown") & t.container_points.eq(0) & 
+t.raw_core_hits.eq(0) & t.free_rays.ge(10)
+evidence=(t.free_quadrants.ge(2)&t.free_grid_fraction.ge(.60)) | (
+t.free_quadrants.ge(1)&t.free_grid_fraction.ge(.95))
+t.loc[safe&evidence,["state","reason"]]=["free","refined_ray_evidence"]
+for _,g in t.groupby(["row","position"]):
+lo=g.index[g.tier.eq(1)]
+hi=g.index[g.tier.eq(2)]
+if len(lo) and len(hi) and t.at[lo[0],"state"]=="free" and t.at[hi[0],
+"state"]=="occupied":
+t.loc[lo,["state","reason"]]=["unknown","stack_consistency_conflict"
+]
+return t
+def refine_dense_evidence(frame):
+"""Additional post-test rule; uses ray evidence only, not truth or TOS."""
+t = refine_evidence(frame)
+good = t[list(REQUIRED)].notna().all(axis=1)
+good &= np.isfinite(t[list(REQUIRED)]).all(axis=1)
+good &= t.free_grid_fraction.between(0,1) & t.free_quadrants.between(0,4)
+mask = (good & t.state.eq("unknown") & t.container_points.eq(0)
+& t.raw_core_hits.eq(0) & t.free_rays.ge(100)
+& t.free_quadrants.ge(2) & t.free_grid_fraction.ge(.45))
+t.loc[mask, ["state","reason"]] = ["free","dense_ray_evidence"]
+for _,g in t.groupby(["row","position"]):
+lo=g.index[g.tier.eq(1)]
+hi=g.index[g.tier.eq(2)]
+if len(lo) and len(hi) and t.at[lo[0],"state"]=="free" and t.at[hi[0],
+"state"]=="occupied":
+t.loc[lo,["state","reason"]]=["unknown","stack_consistency_conflict"
+]
+return t
+Демонстрация приёма и отгрузки (JavaScript)
+Источник: Архив V21: container_yard_diploma/monitor_v21.html. Фрагмент строк 1942–1953 листинга 9 электронного комплекта.
+const targets=['R1-P03-1','R1-P08-1','R2-P04-1'], wrong='R2-P07-1', ids=[
+'SIM-080','SIM-081','SIM-082'];
+const dates=['07.10.2026 08:00','07.10.2026 09:00','07.10.2026 09:01',
+'07.10.2026 09:02','18.10.2026 10:00','18.10.2026 10:01','18.10.2026 10:02']
+;
+const $=id=>document.getElementById(id);let step=0,timer=null,paused=false,
+mode='normal',chosen=null,log=[],view='obs';
+const scenarioDates={normal:dates,error:[dates[0],dates[1],dates[2],dates[3],
+'07.10.2026 09:05','07.10.2026 09:06','07.10.2026 09:07'],unknown:[dates[0],
+dates[1],dates[2],dates[3],'07.10.2026 09:05','07.10.2026 09:06',
+'07.10.2026 09:07']};
+function derive(k,m){let obs={...BASE},tos={...INITIAL_TOS},rows=[];let 
+error=m==='error',unknown=m==='unknown',special=error||unknown;
+if(k>=1){targets.forEach((a,i)=>tos[a]=ids[i]);rows.push({date:dates[1],
+type:'Приём',in:3,out:0,status:'Ожидает сверки',addresses:targets.slice(),
+ids:ids.slice()})}
+if(k>=2){targets.forEach((a,i)=>obs[error&&i===2?wrong:a]=unknown&&i===2?'unknow
+n':'occupied')}
+if(k>=3){rows[0].status=unknown?'Недостаточно данных':error?'Не 
+выполнено':'Выполнено'}
+if(k>=4){if(special){rows.push({date:scenarioDates[m][4],type:error?'Исправление
+':'Повторное наблюдение',in:0,out:0,status:'Ожидает сверки',
+addresses:error?[wrong,targets[2]]:[targets[2]],ids:[ids[2]]})}else{
+targets.forEach(a=>delete tos[a]);rows.push({date:dates[4],type:'Отгрузка',
+in:0,out:3,status:'Ожидает сверки',addresses:targets.slice(),ids:ids.slice()
+})}}
+if(k>=5){if(special){obs[targets[2]]='occupied';if(error)obs[wrong]='free'}else 
+targets.forEach(a=>obs[a]='free')}
+if(k>=6){let good= special?targets.every(a=>obs[a]==='occupied')&&obs[wrong]
+==='free':targets.every(a=>obs[a]==='free');rows[rows.length-1]
+.status=good?'Выполнено':'Не выполнено';if(special&&good)rows[0]
+.status='Выполнено после повторной сверки'}
+let mismatches=Object.keys(obs).filter(a=>obs[a]!=='unknown'&&(obs[a]
+==='occupied')!==Object.hasOwn(tos,a));return {obs,tos,rows,mismatches};}
+Управление демонстрацией (JavaScript)
+Источник: Архив V21: container_yard_diploma/monitor_v21.html. Фрагмент строк 1961–1965 листинга 9 электронного комплекта.
+function stop(){if(timer!==null)clearTimeout(timer);timer=null;$('pause')
+.disabled=true;$('play').disabled=false;$('next').disabled=step>=6}
+function advance(){if(step<6){step++;render()}if(step>=6){timer=setTimeout(()=>{
+stop();paused=false;$('play').textContent='▶ Повторить демонстрацию'},3000)}
+else timer=setTimeout(advance,2000)}
+$('play').onclick=()=>{if(timer!==null)return;if(!paused||step>=6){step=0;
+chosen=null;render()}paused=false;$('play').disabled=true;$('pause')
+.disabled=false;$('next').disabled=true;timer=setTimeout(advance,2000)};
+$('pause').onclick=()=>{stop();paused=true;$('play').textContent='▶ Продолжить'}
+;$('next').onclick=()=>{if(timer===null&&step<6){step++;render()}};
+function reset(){stop();step=0;paused=false;chosen=null;$('detail')
+.textContent='Нажмите на ячейку, чтобы увидеть адрес и историю.';$('play')
+.textContent='▶ Демонстрация – 15 секунд';render()}

@@ -1,0 +1,257 @@
+Листинг В.5 – Сегментация и выделение отдельных контейнеров
+Загрузка зафиксированных весов, разбиение на блоки, объединение предсказаний, кластеризация и сравнительные методы.
+Настройки итоговой серии
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 1 (нумерация с 0), строки 1–65. Фрагмент строк 8–72 листинга 5 электронного комплекта.
+from google.colab import drive
+from pathlib import Path
+import sys, os, subprocess, hashlib, json, time, io, re, shutil, zipfile
+import numpy as np, pandas as pd, torch, torch.nn as nn
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.patches import Patch
+from matplotlib.lines import Line2D
+from IPython.display import display
+from tqdm.auto import tqdm
+from scipy.spatial import cKDTree
+from scipy.optimize import linear_sum_assignment
+from sklearn.cluster import DBSCAN, MeanShift
+from collections import deque
+if not Path('/content/drive/MyDrive').is_dir():
+drive.mount('/content/drive', force_remount=True, timeout_ms=300000)
+assert torch.cuda.is_available(), 'Выберите T4 GPU и повторите запуск.'
+DEVICE=torch.device('cuda')
+subprocess.run([sys.executable,'-m','pip','install','-q','trimesh','embreex',
+'rtree','addict','scipy','scikit-learn','matplotlib','tqdm'],check=True)
+import trimesh
+DRIVE=Path('/content/drive/MyDrive')
+ROOT=DRIVE/'Puma/14.10.26/datasets/robust_os1_layout/refined_six_lidars'
+SOURCE=ROOT/'six_lidar_dataset'
+DATA=DRIVE/'multiscene_optimization/20261205_082337_414386'
+BASE=DRIVE/'ptv3_multiscene_baseline/97067f0dc311fd77'
+OPT=DRIVE/'ptv3_clustering_optimization/29b990b619a31781'
+CKPT=DRIVE/'best_container_model/best_instance_debug_checkpoint.pt'
+model_path=ROOT/'refined_six_lidars.glb'
+def file_sha(p):
+h=hashlib.sha256()
+with Path(p).open('rb') as f:
+for b in iter(lambda:f.read(1024*1024),b''): h.update(b)
+return h.hexdigest()
+def readj(p): return json.loads(Path(p).read_text(encoding='utf-8-sig'))
+manifest=readj(DATA/'experiment_summary.json'); previous=readj(
+BASE/'experiment_summary.json'); selection=readj(OPT/'frozen_selection.json'
+); opt=readj(OPT/'experiment_summary.json')
+assert manifest['complete'] and previous['complete'] and opt['complete'] and 
+opt['weights_unchanged']
+assert not selection['test_used_for_selection']
+assert selection['winner']=={'id':'center_surface_0.15','method':'center_surface
+','tol':.15,'min_pts':30}
+assert file_sha(OPT/'frozen_selection.json')==opt['selection_hash']
+weights_hash=file_sha(CKPT); freeze_hash=file_sha(DATA/'universal_sensor_positio
+ns.csv')
+assert weights_hash==previous['settings']['checkpoint_sha256']
+assert freeze_hash==manifest['frozen_pose_sha256']==previous['settings'][
+'pose_sha256']==opt['pose_sha256']
+assert file_sha(model_path)==manifest['source_model_sha256']
+assert file_sha(DATA/'scenario_manifest.json')==manifest['manifest_sha256']
+meta=readj(SOURCE/'dataset_summary.json'); metadata=meta; SCAN=dict(meta[
+'settings']); source_config=readj(ROOT/'refinement_summary.json').get(
+'config',{})
+CONFIG=readj(DATA/'original_config.json')
+assert CONFIG['surface_tolerance_m']==.15 and CONFIG['occupied_points_required']
+==30 and CONFIG['container_probability_threshold']==.5
+cell_cols=['cell_id','slot','layer','x','y','z','row','position','address',
+'site_address']
+cells=pd.read_csv(DATA/'original_map_reference.csv',usecols=cell_cols)
+assert len(cells)==120 and cells.site_address.is_unique
+centers=cells[['x','y','z']].to_numpy(float)
+WIDTH,LENGTH,HEIGHT=2.444000244140625,6.1100006103515625,2.599999856948852
+DIM=dimensions=np.array([WIDTH,LENGTH,HEIGHT]); ground_z=float(meta[
+'ground_reference_z_m'])
+MIN_RANGE=float(SCAN['min_range_m']); MAX_RANGE=float(SCAN['max_range_m'])
+core_low=centers-DIM/2+CONFIG['cell_inset_m']; core_high=centers+DIM/2-CONFIG[
+'cell_inset_m']
+grid_shape=np.array(CONFIG['free_grid_shape_xyz'],dtype=int); grid_size=int(
+np.prod(grid_shape))
+margin=float(SCAN['roi_margin_xy_m'])
+roi=np.array([[centers[:,0].min()-WIDTH/2-margin,centers[:,1].min()
+-LENGTH/2-margin,ground_z-.30], [centers[:,0].max()+WIDTH/2+margin,centers[
+:,1].max()+LENGTH/2+margin,centers[:,2].max()+HEIGHT/2+.50]])
+GRID=.10; BLOCK=16.; STRIDE=8.; MAX_POINTS=4096; QUERY=512; MIN_POINTS=32; 
+EPS=.75; MIN_SAMPLES=5; IOU=.5; PROB=.5
+assert float(SCAN['voxel_size_m'])==GRID
+frozen=pd.read_csv(DATA/'universal_sensor_positions.csv').sort_values('lidar')
+.reset_index(drop=True)
+selected=pd.read_csv(SOURCE/'sensor_positions.csv').sort_values('lidar')
+.reset_index(drop=True)
+assert frozen.lidar.tolist()==selected.lidar.tolist()==[f'L{i}' for i in range(
+1,7)]
+base_poses={r.lidar:r for _,r in selected.iterrows()}
+print('Проверены веса, позы, исходная модель, параметры коррекции. GPU:',
+torch.cuda.get_device_name(0))
+Загрузка модели
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 2 (нумерация с 0), строки 1–37. Фрагмент строк 77–113 листинга 5 электронного комплекта.
+# Версия PTv3, использованная при обучении.
+subprocess.run([sys.executable,'-m','pip','install','-q','addict','scipy',
+'scikit-learn','matplotlib','tqdm'],check=True)
+COMMIT='4e277e6802eb3a6299fd71f707394d918b96f5fc'
+REPO=Path('/content/ptv3_eval_frozen')
+if not (REPO/'.git').is_dir():
+REPO.mkdir(parents=True,exist_ok=True)
+subprocess.run(['git','init',str(REPO)],check=True)
+subprocess.run(['git','-C',str(REPO),'fetch','--depth','1','https://github.com/P
+ointcept/PointTransformerV3.git',COMMIT],check=True)
+subprocess.run(['git','-C',str(REPO),'checkout','--detach','FETCH_HEAD'],
+check=True)
+assert subprocess.check_output(['git','-C',str(REPO),'rev-parse','HEAD'],
+text=True).strip()==COMMIT
+sys.path.insert(0,str(REPO/'src'))
+from point_transformer_v3.model import PointTransformerV3
+# Загрузка сохранённых весов обученной модели.
+saved=torch.load(CKPT,map_location='cpu',weights_only=False)
+assert int(saved['epoch'])==20
+ns={'torch':torch,'nn':nn,'PointTransformerV3':PointTransformerV3}
+exec(compile(saved['model_definition'],'<saved_model_definition>','exec'),ns)
+model=ns['ContainerCenterModel']()
+def replace_bn(module):
+for name,child in list(module.named_children()):
+if isinstance(child,nn.BatchNorm1d):
+module._modules[name]=nn.LayerNorm(child.num_features,eps=child.eps)
+else: replace_bn(child)
+replace_bn(model)
+model.load_state_dict(saved['model_state_dict'],strict=True)
+model=model.to(DEVICE).eval()
+for p in model.parameters(): p.requires_grad_(False)
+torch.manual_seed(42)
+torch.cuda.manual_seed_all(42)
+print('Веса загружены строго, эпоха:',saved['epoch'])
+# Проверка прямого прохода на синтетических данных.
+grid=np.array([[i%8,(i//8)%8,i//64] for i in range(256)],dtype=np.int32)
+xyz=grid.astype(np.float32)*.1
+with torch.inference_mode():
+a,b=model(dict(coord=torch.tensor(xyz,device=DEVICE),grid_coord=torch.tensor
+(grid,device=DEVICE),feat=torch.tensor(np.column_stack([xyz,xyz[:,2]])
+.astype(np.float32),device=DEVICE),offset=torch.tensor([len(xyz)],
+dtype=torch.long,device=DEVICE)))
+assert tuple(a.shape)==(256,2) and tuple(b.shape)==(256,3) and torch.isfinite(a)
+.all() and torch.isfinite(b).all()
+print('MODEL_FORWARD_OK')
+Получение предсказаний и кластеризация
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 7 (нумерация с 0), строки 72–165. Фрагмент строк 118–211 листинга 5 электронного комплекта.
+def make_blocks(raw,r2p):
+low=np.floor(raw[:,:2].min(axis=0)/STRIDE)*STRIDE
+high=raw[:,:2].max(axis=0)
+for x in np.arange(low[0],high[0]+1e-8,STRIDE):
+xrows=np.flatnonzero((raw[:,0]>=x)&(raw[:,0]<x+BLOCK))
+for y in np.arange(low[1],high[1]+1e-8,STRIDE):
+rows=xrows[(raw[xrows,1]>=y)&(raw[xrows,1]<y+BLOCK)]
+if len(rows)>=MIN_POINTS and (r2p[rows]>=0).any():
+yield np.array([x,y,ground_z]),rows
+def predict(raw,r2p,n):
+rng=np.random.default_rng(42)
+grid=np.floor(raw/GRID).astype(np.int64)
+sums=np.zeros((n,3),float); probs=np.zeros(n,float); counts=np.zeros(n,
+np.int64)
+blocks=list(make_blocks(raw,r2p)); passes=0
+@torch.inference_mode()
+def forward(rows,origin):
+nonlocal passes
+if len(rows)<MIN_POINTS: return None
+coord=(raw[rows]-origin).astype(np.float32)
+g=grid[rows].copy(); g-=g.min(axis=0)
+feat=np.column_stack([coord,raw[rows,2]-ground_z]).astype(np.float32)
+logits,offsets=model(dict(coord=torch.tensor(coord,device=DEVICE),
+grid_coord=torch.tensor(g.astype(np.int32),device=DEVICE),
+feat=torch.tensor(feat,device=DEVICE),offset=torch.tensor([len(rows)
+],dtype=torch.long,device=DEVICE)))
+pr=torch.softmax(logits,dim=1)[:,0].cpu().numpy()
+ctr=raw[rows]+offsets.cpu().numpy()
+assert np.isfinite(pr).all() and np.isfinite(ctr).all(), 'Нечисловые 
+предсказания'
+passes+=1
+return pr,ctr
+def add(ids,p,c):
+ok=ids>=0
+np.add.at(probs,ids[ok],p[ok]); np.add.at(sums,ids[ok],c[ok]); 
+np.add.at(counts,ids[ok],1)
+# Один контекстный пример на каждый блок.
+# Выбор точек без использования разметки.
+for origin,rows in blocks:
+sh=rng.permutation(rows)
+_,ix=np.unique(grid[sh],axis=0,return_index=True)
+reps=sh[ix]
+if len(reps)>MAX_POINTS: reps=rng.choice(reps,MAX_POINTS,replace=False)
+pred=forward(reps,origin)
+if pred is not None: add(r2p[reps],*pred)
+initial=int((counts>0).sum())
+# По одной исходной точке для каждого
+вокселя без предсказания.
+rr=np.flatnonzero(r2p>=0); ids,ix=np.unique(r2p[rr],return_index=True)
+rep=np.full(n,-1,dtype=np.int64); rep[ids]=rr[ix]
+missing=np.flatnonzero(counts==0); qraw=rep[missing]
+assert (qraw>=0).all()
+for origin,rows in blocks:
+q=raw[qraw]; mask=np.all((q[:,:2]>=origin[:2])&(q[:,:2]<origin[:2]
++BLOCK),axis=1)
+queries=rng.permutation(missing[mask])
+if not len(queries): continue
+sh=rng.permutation(rows); _,ix=np.unique(grid[sh],axis=0,
+return_index=True); reps=sh[ix]
+rep_keys=[tuple(v) for v in grid[reps]]
+for k in range(0,len(queries),QUERY):
+target=queries[k:k+QUERY]; target_rows=rep[target]
+keys,first,inverse=np.unique(grid[target_rows],axis=0,
+return_index=True,return_inverse=True)
+query_rows=target_rows[first]; keyset={tuple(v) for v in keys}
+context=reps[np.fromiter((v not in keyset for v in rep_keys),bool,
+len(rep_keys))]
+take=min(MAX_POINTS-len(query_rows),len(context))
+if take: context=rng.choice(context,take,replace=False)
+else: context=np.empty(0,np.int64)
+pred=forward(np.r_[query_rows,context],origin)
+if pred is not None:
+p,c=pred; add(target,p[:len(query_rows)][inverse],c[:len(
+query_rows)][inverse])
+covered=counts>0
+p=np.full(n,np.nan); c=np.full((n,3),np.nan)
+p[covered]=probs[covered]/counts[covered]
+c[covered]=sums[covered]/counts[covered,None]
+return p,c,counts,passes,initial
+def dbscan_safe(x):
+# DBSCAN: обход связных компонент опорных точек
+# без хранения всех списков соседей.
+if not len(x): return np.empty(0,np.int32)
+tree=cKDTree(x)
+counts=tree.query_ball_point(x,EPS,return_length=True,workers=-1)
+if counts.sum()*16 < 350*1024**2:
+return DBSCAN(eps=EPS,min_samples=MIN_SAMPLES,algorithm='kd_tree',
+n_jobs=-1).fit_predict(x).astype(np.int32)
+core=counts>=MIN_SAMPLES; lab=np.full(len(x),-1,np.int32); label=0
+for start in range(len(x)):
+if not core[start] or lab[start]>=0: continue
+lab[start]=label; queue=deque([start])
+while queue:
+i=queue.popleft()
+neigh=np.asarray(tree.query_ball_point(x[i],EPS),dtype=np.int64)
+new=neigh[lab[neigh]<0]
+lab[new]=label; queue.extend(new[core[new]].tolist())
+label+=1
+return lab
+def cluster(p,c,count):
+labels=np.full(len(p),-3,np.int32); labels[count>0]=-2
+selected=(count>0)&(p>=PROB)
+labels[selected]=dbscan_safe(c[selected])
+return labels
+MeanShift – сравнительный вариант
+Источник: PTv3_Final_Validation_v19.ipynb, ячейка 7 (нумерация с 0), строки 177–186. Фрагмент строк 216–225 листинга 5 электронного комплекта.
+def mean_shift(c,bw):
+rng=np.random.default_rng(42)
+sample=c if len(c)<=8000 else c[rng.choice(len(c),8000,replace=False)]
+# При ошибке поиск повторяется с min_bin_freq=1.
+try:
+fit=MeanShift(bandwidth=bw,bin_seeding=True,min_bin_freq=2,
+cluster_all=False,max_iter=100,n_jobs=1).fit(sample)
+except ValueError:
+fit=MeanShift(bandwidth=bw,bin_seeding=True,min_bin_freq=1,
+cluster_all=False,max_iter=100,n_jobs=1).fit(sample)
+d,j=cKDTree(fit.cluster_centers_).query(c,workers=2)
+return np.where(d<=bw,j,-1).astype(np.int32)
